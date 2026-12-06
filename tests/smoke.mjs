@@ -276,6 +276,43 @@ try {
     assert.equal(await page.locator(".item-row", { hasText: "42" }).locator(".item-tags .tag.success").textContent(), "Disponible");
   });
 
+  await step("prepara un reporte por correo sin enviarlo ni adjuntar inventario", async () => {
+    await nav("Inventario");
+    await nav("Ayuda");
+    await page.locator("#feedback-name").fill("Daniel & equipo");
+    await page.locator("#feedback-message").fill("   ");
+    await page.getByRole("button", { name: "Preparar reporte" }).click();
+    await expectToast(/Escribe una descripción/);
+    await page.locator("#feedback-message").fill('Al buscar "cámara & lente", no veo el equipo. <img src=x onerror="window.__xss=1">');
+    await page.getByRole("button", { name: "Preparar reporte" }).click();
+    const href = await page.locator("[data-feedback-mail]").getAttribute("href");
+    assert.match(href, /^mailto:quiramastudio@gmail\.com\?/);
+    const params = new URLSearchParams(href.split("?")[1]);
+    assert.equal(params.get("subject"), "[FotoStock] Error");
+    assert.match(params.get("body"), /Sección: Inventario/);
+    assert.match(params.get("body"), /Versión: 5/);
+    assert.match(params.get("body"), /Daniel & equipo/);
+    assert.doesNotMatch(params.get("body"), /SN-1|Flash Godox|Boda/);
+    assert.equal(await page.evaluate(() => window.__xss), undefined);
+    await noHorizontalScroll("ayuda");
+    await shot("07-reporte");
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      writeText: async (value) => { window.__copiedReport = value; },
+    } }));
+    await page.getByRole("button", { name: "Copiar reporte" }).click();
+    await expectToast(/Reporte copiado/);
+    assert.equal(await page.evaluate(() => window.__copiedReport), await page.locator("[data-feedback-text]").inputValue());
+    await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw new Error("sin permiso"); }; });
+    await page.getByRole("button", { name: "Copiar reporte" }).click();
+    await expectToast(/texto quedó seleccionado/);
+    assert.ok(await page.locator("[data-feedback-text]").evaluate((el) => el.selectionEnd === el.value.length));
+    await page.locator("#feedback-message").fill("Una sugerencia nueva");
+    assert.equal(await page.locator("[data-feedback-preview]").isVisible(), false);
+    await nav("Panel");
+    await nav("Ayuda");
+    assert.equal(await page.locator("#feedback-message").inputValue(), "Una sugerencia nueva");
+  });
+
   await step("abre sin internet (service worker)", async () => {
     await page.evaluate(() => navigator.serviceWorker.ready);
     await page.reload();

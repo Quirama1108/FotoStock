@@ -717,6 +717,18 @@ legend {
   flex-shrink: 0;
 }
 
+.feedback-card {
+  max-width: 48rem;
+}
+
+.feedback-card a {
+  overflow-wrap: anywhere;
+}
+
+[data-feedback-text] {
+  min-height: 15rem;
+}
+
 .unit-editor, .pick-group {
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -992,7 +1004,7 @@ legend {
   }
 
   .nav {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 0.2rem;
   }
 
@@ -1002,7 +1014,7 @@ legend {
     justify-content: center;
     gap: 0.2rem;
     padding: 0.3rem 0.1rem;
-    font-size: 0.72rem;
+    font-size: clamp(0.62rem, 2.7vw, 0.72rem);
     text-align: center;
   }
 

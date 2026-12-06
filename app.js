@@ -2,6 +2,8 @@ const DB_NAME = "fotostock";
 const STORE = "kv";
 const DATA_KEY = "data";
 const BACKUP_REMINDER_DAYS = 7;
+const APP_VERSION = "5";
+const FEEDBACK_EMAIL = "quiramastudio@gmail.com";
 
 // Base categories ship with the app; users add their own (state.categories) and can
 // delete any (base ones are hidden via state.hiddenCategories).
@@ -49,6 +51,7 @@ const icons = {
   inventory: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
   packages: '<path d="M10 6h10M10 12h10M10 18h10M3.5 6l1.5 1.5L7.5 5M3.5 12l1.5 1.5 2.5-2.5M3.5 18l1.5 1.5 2.5-2.5"/>',
   backup: '<path d="M12 3v12M8 11l4 4 4-4M4 17v3h16v-3"/>',
+  feedback: '<path d="M4 4h16v12H8l-4 4V4z"/><path d="M8 8h8M8 12h5"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/>',
   trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
   back: '<path d="M9 14l-4-4 4-4M5 10h10a4 4 0 010 8h-3"/>',
@@ -72,6 +75,8 @@ const state = {
     statusFilter: "todos",
     conditionFilter: "todos",
     packageBagFilter: "todos",
+    feedbackFrom: "Panel",
+    feedbackDraft: { type: "Error", name: "", message: "" },
   },
 };
 
@@ -442,6 +447,7 @@ function renderShell() {
     ["inventory", "Inventario"],
     ["packages", "Producciones"],
     ["backup", "Respaldo"],
+    ["feedback", "Ayuda"],
   ];
 
   return `
@@ -477,6 +483,7 @@ function renderShell() {
 }
 
 function renderActiveView() {
+  if (state.ui.view === "feedback") return renderFeedbackView();
   if (state.ui.loading) return `<section class="card empty">Cargando inventario...</section>`;
   if (state.ui.error) {
     return `
@@ -488,6 +495,36 @@ function renderActiveView() {
   if (state.ui.view === "packages") return renderPackagesView();
   if (state.ui.view === "backup") return renderBackupView();
   return renderDashboard();
+}
+
+function renderFeedbackView() {
+  const draft = state.ui.feedbackDraft;
+  return `${renderTopbar("Ayuda y reportes", "Cuéntanos si encontraste un error o tienes una sugerencia.")}
+    <section class="card pad feedback-card">
+      <p class="small">Para: <a href="mailto:${FEEDBACK_EMAIL}">${FEEDBACK_EMAIL}</a></p>
+      <form class="form-stack" data-feedback-form>
+        <div class="field"><label for="feedback-type">Tipo de reporte</label>
+          <select id="feedback-type" name="type">${["Error", "Sugerencia", "Comentario"].map((type) => `<option ${draft.type === type ? "selected" : ""}>${type}</option>`).join("")}</select>
+        </div>
+        <div class="field"><label for="feedback-name">Tu nombre (opcional)</label>
+          <input id="feedback-name" name="name" maxlength="80" autocomplete="name" value="${esc(draft.name)}" />
+        </div>
+        <div class="field"><label for="feedback-message">Descripción</label>
+          <textarea id="feedback-message" name="message" maxlength="1500" required placeholder="¿Qué estabas haciendo? ¿Qué pasó y qué esperabas que ocurriera?">${esc(draft.message)}</textarea>
+        </div>
+        <p class="small">Se incluirán la versión de FotoStock, la sección y los datos básicos del navegador. Tu inventario y tus producciones permanecen en tu dispositivo.</p>
+        <button class="button primary" type="submit">Preparar reporte</button>
+      </form>
+      <section class="form-stack section" data-feedback-preview hidden>
+        <h3>Reporte preparado</h3>
+        <p class="small">Abre tu correo y pulsa Enviar para hacérnoslo llegar. Si usas Gmail en el navegador, puedes copiar el reporte y enviarlo a ${FEEDBACK_EMAIL}.</p>
+        <textarea data-feedback-text aria-label="Texto del reporte" readonly rows="12"></textarea>
+        <div class="actions start">
+          <a class="button primary" data-feedback-mail>Abrir correo</a>
+          <button class="button" type="button" data-copy-feedback>Copiar reporte</button>
+        </div>
+      </section>
+    </section>`;
 }
 
 function renderTopbar(title, subtitle, actions = "") {
@@ -1108,6 +1145,7 @@ function renderPackageItemsModal() {
 // ---------- Events (delegated once, so re-rendering never loses listeners) ----------
 
 const clickActions = [
+  ["data-copy-feedback", () => copyFeedback()],
   ["data-add-unit", () => resizeUnitEditors(document.querySelectorAll("[data-unit-id]").length + 1)],
   ["data-remove-unit", (el) => removeUnitEditor(el.dataset.removeUnit)],
   ["data-view", (el) => setView(el.dataset.view)],
@@ -1142,6 +1180,11 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("input", (event) => {
   const el = event.target;
+  if (el.closest("[data-feedback-form]")) {
+    state.ui.feedbackDraft[el.name] = el.value;
+    document.querySelector("[data-feedback-preview]").hidden = true;
+    document.querySelector("[data-feedback-mail]").removeAttribute("href");
+  }
   if (el.matches("[data-search]")) {
     state.ui.search = el.value;
     refreshRows();
@@ -1179,6 +1222,7 @@ document.addEventListener("submit", (event) => {
   if (form.matches("[data-item-form]")) saveItemFromForm(form, event.submitter?.value === "again");
   if (form.matches("[data-package-form]")) savePackageFromForm(form);
   if (form.matches("[data-package-items-form]")) savePackageItemsFromForm(form);
+  if (form.matches("[data-feedback-form]")) prepareFeedback(form);
 });
 
 // Press and hold an inventory row (finger or mouse) to preview its details; release to hide.
@@ -1296,6 +1340,9 @@ function resizeUnitEditors(count) {
 }
 
 function setView(view) {
+  if (view === "feedback" && state.ui.view !== "feedback") {
+    state.ui.feedbackFrom = ({ dashboard: "Panel", inventory: "Inventario", packages: "Producciones", backup: "Respaldo" })[state.ui.view] || "FotoStock";
+  }
   state.ui.view = view;
   modal = null;
   render();
@@ -1314,6 +1361,38 @@ function closeModal() {
 }
 
 // ---------- Actions ----------
+
+function prepareFeedback(form) {
+  const data = Object.fromEntries(new FormData(form));
+  const message = data.message.trim();
+  if (!message) return showToast("Escribe una descripción para preparar el reporte.", "danger");
+  const type = ["Error", "Sugerencia", "Comentario"].includes(data.type) ? data.type : "Comentario";
+  const subject = `[FotoStock] ${type}`;
+  const body = [
+    `Tipo: ${type}`, `Nombre: ${data.name.trim() || "Sin indicar"}`, "", "Descripción:", message, "",
+    "Datos de la app:", `Versión: ${APP_VERSION}`, `Sección: ${state.ui.feedbackFrom}`,
+    `Sitio: ${location.origin}${location.pathname}`, `Fecha: ${new Date().toISOString()}`,
+    `Navegador: ${navigator.userAgent}`, `Idioma: ${navigator.language}`, `Pantalla: ${innerWidth} × ${innerHeight}`,
+  ].join("\n");
+  document.querySelector("[data-feedback-text]").value = `Para: ${FEEDBACK_EMAIL}\nAsunto: ${subject}\n\n${body}`;
+  document.querySelector("[data-feedback-mail]").href = `mailto:${FEEDBACK_EMAIL}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  const preview = document.querySelector("[data-feedback-preview]");
+  preview.hidden = false;
+  preview.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+
+async function copyFeedback() {
+  const field = document.querySelector("[data-feedback-text]");
+  if (!field?.value) return;
+  try {
+    await navigator.clipboard.writeText(field.value);
+    showToast("Reporte copiado. Pégalo en tu correo para enviarlo.");
+  } catch {
+    field.focus();
+    field.select();
+    showToast("El texto quedó seleccionado. Usa Copiar para llevarlo a tu correo.");
+  }
+}
 
 async function saveItemFromForm(form, again) {
   const data = Object.fromEntries(new FormData(form));

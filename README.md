@@ -21,6 +21,10 @@
 - En datos anteriores, el serial existente se conserva en la primera unidad; las restantes no reciben seriales inventados y aparecen con un aviso para revisar los datos heredados. Una producción antigua con varias unidades de un producto queda **Pendiente de identificar**. En producciones abiertas hay que elegir las unidades antes de finalizar; se conservan las marcas anteriores de salida y regreso. Las producciones ya finalizadas conservan el registro por cantidades y el aviso de que sus seriales no fueron registrados.
 - `npm test` ejecuta las pruebas generales y las de unidades, reservas, regresos parciales y migración. Con `DESKTOP=1` usa una ventana de escritorio; `SHOTS=<carpeta>` guarda capturas.
 
+### Reportes y sugerencias
+
+La pestaña **Ayuda** permite preparar un reporte de error, sugerencia o comentario para `quiramastudio@gmail.com`. El nombre es opcional. Se añade versión, sección, fecha, URL sin parámetros y datos básicos del navegador, sin adjuntar inventario ni producciones. **Abrir correo** abre la aplicación de correo configurada; el usuario debe pulsar Enviar allí. **Copiar reporte** permite pegarlo en Gmail u otro cliente si no hay una aplicación configurada. No requiere servidor de correo ni credenciales en el frontend, y preparar un reporte funciona sin conexión.
+
 FotoStock es una aplicacion web para administrar inventario de material fotografico, preparar paquetes para producciones y validar checklist de salida/regreso. El proyecto fue desarrollado como entrega de Cloud Computing y despliega una solucion funcional combinando frontend estatico, backend serverless, persistencia, redes, seguridad, observabilidad y estimacion de costos.
 
 ## Demo
