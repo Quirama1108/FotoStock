@@ -106,21 +106,21 @@ try {
     answers.push("lentes");
     await page.locator("[data-add-category]").click();
     await expectToast(/Ya existe/);
-    await expectCount(page.locator(".chip.is-active", { hasText: /^Drones$/ }), 1);
+    assert.equal(await page.locator("[data-category-filter] option:checked").textContent(), "Drones");
     assert.equal(await page.evaluate(() => window.__xss), undefined);
     await page.locator("[data-delete-category]").click();
     await expectToast(/borrada/);
-    await expectCount(page.locator(".chip", { hasText: "Drones" }), 0);
+    await expectCount(page.locator("[data-category-filter] option", { hasText: "Drones" }), 0);
     await nav("Panel");
   });
 
   await step("borrar una categoría base deja sus equipos en 'Sin categoría' (no elegible)", async () => {
     await nav("Inventario");
-    await expectCount(page.locator("[data-category=sin-categoria]"), 0);
-    await page.locator("[data-category=lentes]").click();
+    await expectCount(page.locator("[data-category-filter] option[value=sin-categoria]"), 0);
+    await page.locator("[data-category-filter]").selectOption("lentes");
     await page.locator("[data-delete-category]").click();
     await expectToast(/borrada/);
-    await expectCount(page.locator("[data-category=lentes]"), 0);
+    await expectCount(page.locator("[data-category-filter] option[value=lentes]"), 0);
     await page.locator(".item-row", { hasText: "Lente 50mm" }).getByText("Sin categoría").waitFor();
     await page.locator(".item-row", { hasText: "Lente 50mm" }).getByRole("button", { name: /Editar/ }).click();
     const select = page.locator("[data-item-form] [name=category]");
@@ -129,7 +129,7 @@ try {
     await page.getByRole("button", { name: "Guardar cambios" }).click();
     await expectToast(/actualizado/);
     await page.locator(".item-row", { hasText: "Lente 50mm" }).getByText("Sin categoría").waitFor();
-    await page.locator("[data-category=sin-categoria]").waitFor();
+    await expectCount(page.locator("[data-category-filter] option[value=sin-categoria]"), 1);
     await nav("Panel");
   });
 
@@ -290,7 +290,7 @@ try {
     const params = new URLSearchParams(href.split("?")[1]);
     assert.equal(params.get("subject"), "[FotoStock] Error");
     assert.match(params.get("body"), /Sección: Inventario/);
-    assert.match(params.get("body"), /Versión: 5/);
+    assert.match(params.get("body"), /Versión: 6/);
     assert.match(params.get("body"), /Daniel & equipo/);
     assert.doesNotMatch(params.get("body"), /SN-1|Flash Godox|Boda/);
     assert.equal(await page.evaluate(() => window.__xss), undefined);

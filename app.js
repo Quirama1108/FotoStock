@@ -2,7 +2,7 @@ const DB_NAME = "fotostock";
 const STORE = "kv";
 const DATA_KEY = "data";
 const BACKUP_REMINDER_DAYS = 7;
-const APP_VERSION = "5";
+const APP_VERSION = "6";
 const FEEDBACK_EMAIL = "quiramastudio@gmail.com";
 
 // Base categories ship with the app; users add their own (state.categories) and can
@@ -187,6 +187,7 @@ function normalizeData(raw) {
             ...item, id: `${id}-u-${i + 1}`, serial: i === 0 ? item.serial : "", needs_review: i > 0,
           }))
         : item.units.slice(0, 9999);
+      const accessories = normalizeAccessories(item.accessories);
       const units = source.map((value, i) => {
         const unit = value && typeof value === "object" ? value : {};
         let unitId = str(unit.id, 100);
@@ -203,6 +204,7 @@ function normalizeData(raw) {
           loan_since: isoDate(unit.loan_since),
           notes: str(unit.notes, 2000),
           needs_review: unit.needs_review === true,
+          accessoryChecks: Object.fromEntries(accessories.filter((accessory) => unit.accessoryChecks?.[accessory.id] === true).map((accessory) => [accessory.id, true])),
         };
       });
       return {
@@ -210,7 +212,7 @@ function normalizeData(raw) {
         name: str(item.name, 120),
         category: categoryIds.has(item.category) ? item.category : UNCATEGORIZED.id,
         description: str(item.description, 2000),
-        accessories: normalizeAccessories(item.accessories),
+        accessories,
         quantity: units.length,
         units,
         notes: str(item.notes, 2000),
@@ -655,19 +657,20 @@ function renderLoanRow({ item, unit }) {
 }
 
 function renderInventoryView() {
-  const chip = (id, label) =>
-    `<button class="chip ${state.ui.category === id ? "is-active" : ""}" data-category="${esc(id)}">${esc(label)}</button>`;
-
   return `
     ${renderTopbar("Inventario", "", `<button class="button primary" data-open-modal="item">+ Nuevo material</button>`)}
     <section>
-      <div class="category-strip">${chip("todos", "Todos")}${listedCategories().map((c) => chip(c.id, c.label)).join("")}
+      <div class="actions category-actions">
         <button class="chip" data-add-category>+ Categoría</button>
         ${state.categories.some((c) => c.id === state.ui.category) ? `<button class="chip" data-rename-category>${icon("edit")} Renombrar</button>` : ""}
         ${allCategories().some((c) => c.id === state.ui.category) ? `<button class="chip danger" data-delete-category>${icon("trash")} Borrar</button>` : ""}
       </div>
       <div class="toolbar">
         <input type="search" data-search placeholder="Buscar nombre, serial, ubicación o persona" value="${esc(state.ui.search)}" />
+        <select data-category-filter aria-label="Filtrar por categoría">
+          <option value="todos">Todas las categorías</option>
+          ${listedCategories().map((category) => `<option value="${esc(category.id)}" ${state.ui.category === category.id ? "selected" : ""}>${esc(category.label)}</option>`).join("")}
+        </select>
         <select data-status-filter aria-label="Filtrar por estado">
           <option value="todos">Todos los estados</option>
           ${Object.entries(statusLabels)
@@ -735,6 +738,7 @@ function renderItemRow(item) {
               ${activeAssignment(unit) && unit.location ? `<div class="small">Ubicación habitual: ${esc(unit.location)}</div>` : ""}
               ${unit.needs_review ? `<div class="small">Revisar datos de esta unidad</div>` : ""}
               ${unit.notes ? `<div class="small">${esc(unit.notes)}</div>` : ""}
+              ${item.accessories.length ? `<div class="small">Accesorios comprobados: ${item.accessories.filter((accessory) => unit.accessoryChecks?.[accessory.id]).length} de ${item.accessories.length}</div>` : ""}
             </div>
             <span class="tag ${statusClass[unitStatus(unit, item)]}">${esc(unitStatusLabel(unit, item))}</span>
             ${unit.loan_to ? `<button class="button compact" data-return-loan="${esc(unit.id)}">Devuelto</button>` : ""}
@@ -963,6 +967,10 @@ function renderItemModal(item) {
   const isEdit = Boolean(item);
   const category = item?.category || modal.category;
   const units = item?.units || [newUnit(1)];
+  modal.accessoryDraft ||= {
+    accessories: (item?.accessories || []).map((accessory) => ({ ...accessory })),
+    checks: Object.fromEntries(units.map((unit) => [unit.id, { ...unit.accessoryChecks }])),
+  };
   const options = (values, current) =>
     values.map(([value, label]) => `<option value="${value}" ${current === value ? "selected" : ""}>${label}</option>`).join("");
 
@@ -994,6 +1002,7 @@ function renderItemModal(item) {
             <textarea id="f-accessories" name="accessories" maxlength="12100" placeholder="Tapa delantera&#10;Tapa trasera&#10;Parasol">${esc((item?.accessories || []).map((accessory) => accessory.name).join("\n"))}</textarea>
             <p class="small">Agrega solo lo que necesites comprobar. Esta lista se aplica a cada unidad del producto.</p>
           </div>
+          <div data-inventory-accessory-checks>${renderInventoryAccessoryChecks(modal.accessoryDraft, units)}</div>
         </details>
         <div class="field">
           <label for="f-quantity">Unidades</label>
@@ -1017,7 +1026,42 @@ function renderItemModal(item) {
 }
 
 function newUnit(number) {
-  return { id: uid(), label: `Unidad ${number}`, serial: "", location: "", status: "disponible", condition: "Bueno", loan_to: "", loan_since: "", notes: "", needs_review: false };
+  return { id: uid(), label: `Unidad ${number}`, serial: "", location: "", status: "disponible", condition: "Bueno", loan_to: "", loan_since: "", notes: "", needs_review: false, accessoryChecks: {} };
+}
+
+function renderInventoryAccessoryChecks(draft, units) {
+  if (!draft.accessories.length) return `<p class="small">Al escribir los accesorios aparecerán sus casillas de comprobación.</p>`;
+  return `<p class="small">Marca los accesorios que comprobaste que están presentes en cada unidad.</p>` + units.map((unit) => `<fieldset class="inventory-accessory-group">
+    <legend>${esc(unitName(unit))}</legend>
+    ${draft.accessories.map((accessory) => `<label class="accessory-row">
+      <input type="checkbox" data-inventory-accessory="${esc(accessory.id)}" data-accessory-unit="${esc(unit.id)}" ${draft.checks[unit.id]?.[accessory.id] ? "checked" : ""} />
+      <span>${esc(accessory.name)}</span>
+    </label>`).join("")}
+  </fieldset>`).join("");
+}
+
+function captureInventoryAccessoryChecks() {
+  const draft = modal?.accessoryDraft;
+  if (!draft) return;
+  document.querySelectorAll("[data-inventory-accessory]").forEach((input) => {
+    draft.checks[input.dataset.accessoryUnit] ||= {};
+    draft.checks[input.dataset.accessoryUnit][input.dataset.inventoryAccessory] = input.checked;
+  });
+}
+
+function refreshInventoryAccessoryChecks() {
+  const container = document.querySelector("[data-inventory-accessory-checks]");
+  if (!container || !modal?.accessoryDraft) return;
+  captureInventoryAccessoryChecks();
+  const draft = modal.accessoryDraft;
+  draft.accessories = normalizeAccessories(document.querySelector("#f-accessories").value.split(/\r?\n/).map((name) =>
+    draft.accessories.find((accessory) => accessory.name.toLowerCase() === name.trim().toLowerCase()) || name));
+  const units = [...document.querySelectorAll("[data-unit-id]")].map((editor) => ({
+    id: editor.dataset.unitId,
+    label: editor.querySelector("[name=label]").value || "Sin identificador",
+    serial: editor.querySelector("[name=serial]").value,
+  }));
+  container.innerHTML = renderInventoryAccessoryChecks(draft, units);
 }
 
 function renderUnitEditor(unit, index, expand = false) {
@@ -1151,7 +1195,6 @@ const clickActions = [
   ["data-view", (el) => setView(el.dataset.view)],
   ["data-reload", () => location.reload()],
   ["data-open-modal", (el) => openModal({ type: el.dataset.openModal, category: state.ui.category })],
-  ["data-category", (el) => ((state.ui.category = el.dataset.category), render())],
   ["data-category-jump", (el) => ((state.ui.category = el.dataset.categoryJump), (state.ui.statusFilter = "todos"), setView("inventory"))],
   ["data-status-jump", (el) => ((state.ui.statusFilter = el.dataset.statusJump), (state.ui.category = "todos"), setView("inventory"))],
   ["data-add-category", () => saveCategory()],
@@ -1193,14 +1236,18 @@ document.addEventListener("input", (event) => {
     filterPicker();
   }
   if (el.matches("[data-unit-bag]")) refreshPickerBagOptions();
+  if (el.matches("#f-accessories")) refreshInventoryAccessoryChecks();
   if (el.matches("[data-unit-id] [name=serial], [data-unit-id] [name=label]")) {
     const editor = el.closest("[data-unit-id]");
     editor.querySelector("[data-unit-title]").textContent = editor.querySelector("[name=serial]").value || editor.querySelector("[name=label]").value || "Sin identificador";
+    refreshInventoryAccessoryChecks();
   }
 });
 
 document.addEventListener("change", (event) => {
   const el = event.target;
+  if (el.matches("[data-category-filter]")) (state.ui.category = el.value), render();
+  if (el.matches("[data-inventory-accessory]")) captureInventoryAccessoryChecks();
   if (el.matches("[data-status-filter]")) (state.ui.statusFilter = el.value), refreshRows();
   if (el.matches("[data-condition-filter]")) (state.ui.conditionFilter = el.value), refreshRows();
   if (el.matches("[data-unit-count]")) resizeUnitEditors(Number(el.value));
@@ -1304,6 +1351,7 @@ function removeUnitEditor(id) {
   if (!confirm("¿Eliminar esta unidad del producto?")) return;
   editor.remove();
   document.querySelector("[data-unit-count]").value = count - 1;
+  refreshInventoryAccessoryChecks();
 }
 
 function resizeUnitEditors(count) {
@@ -1337,6 +1385,7 @@ function resizeUnitEditors(count) {
   }
   if (count <= 5) [...list.children].forEach((editor) => (editor.open = true));
   input.value = count;
+  refreshInventoryAccessoryChecks();
 }
 
 function setView(view) {
@@ -1395,6 +1444,7 @@ async function copyFeedback() {
 }
 
 async function saveItemFromForm(form, again) {
+  refreshInventoryAccessoryChecks();
   const data = Object.fromEntries(new FormData(form));
   const id = form.dataset.id;
   const existing = inventoryById(id);
@@ -1407,6 +1457,8 @@ async function saveItemFromForm(form, again) {
       serial: value("serial"), location: value("location"), status: value("status"), condition: value("condition"),
       loan_to: value("loan_to"), loan_since: value("loan_to") ? value("loan_since") || today() : "",
       notes: value("unit_notes"),
+      accessoryChecks: Object.fromEntries(modal.accessoryDraft.accessories.filter((accessory) =>
+        modal.accessoryDraft.checks[editor.dataset.unitId]?.[accessory.id] === true).map((accessory) => [accessory.id, true])),
     };
     // Saving another unit must not silently clear migration reminders in collapsed editors.
     unit.needs_review = previous?.needs_review === true && !editor.open;
@@ -1417,8 +1469,7 @@ async function saveItemFromForm(form, again) {
     // Empty when the item sits in "Sin categoría" and the user didn't pick a new one.
     category: data.category || UNCATEGORIZED.id,
     description: data.description.trim(),
-    accessories: normalizeAccessories(data.accessories.split(/\r?\n/).map((name) =>
-      existing?.accessories.find((accessory) => accessory.name.toLowerCase() === name.trim().toLowerCase()) || name)),
+    accessories: modal.accessoryDraft.accessories.map((accessory) => ({ ...accessory })),
     quantity: units.length,
     units,
     notes: form.querySelector("#f-notes").value.trim(),

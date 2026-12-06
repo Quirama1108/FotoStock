@@ -351,9 +351,30 @@ h3 {
 
 .toolbar {
   display: grid;
-  grid-template-columns: minmax(14rem, 1fr) 12rem 12rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.6rem;
   margin: 0.8rem 0;
+}
+
+.toolbar [data-search] {
+  grid-column: 1 / -1;
+}
+
+.category-actions {
+  justify-content: flex-start;
+}
+
+.inventory-accessory-group {
+  min-width: 0;
+  margin-block: 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 0.4rem 0.7rem;
+  overflow-wrap: anywhere;
+}
+
+.inventory-accessory-group legend {
+  padding-inline: 0.3rem;
 }
 
 .category-strip {
@@ -1031,6 +1052,10 @@ legend {
   }
 
   .toolbar [data-search] {
+    grid-column: 1 / -1;
+  }
+
+  .toolbar [data-category-filter] {
     grid-column: 1 / -1;
   }
 

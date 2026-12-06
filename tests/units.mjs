@@ -45,6 +45,8 @@ const choose = (serial) => page.locator(".selectable", { has: page.locator("stro
 const bagInput = (serial) => choose(serial).locator("../..").locator("[data-unit-bag]");
 const accessory = (serial, name) => page.locator(".production-unit", { has: page.locator(".check-row", { hasText: serial }) })
   .locator(".accessory-row", { hasText: name }).locator("input");
+const inventoryAccessory = (index, name) => page.locator(".inventory-accessory-group").nth(index)
+  .locator(".accessory-row", { hasText: name }).locator("input");
 async function production(name) {
   await nav("Producciones");
   await page.getByRole("button", { name: "+ Nueva producción" }).click();
@@ -70,9 +72,12 @@ try {
     await page.locator("#f-category").selectOption("memorias");
     await page.locator(".accessories-editor summary").click();
     await page.locator("#f-accessories").fill("Estuche\nAdaptador\nestuche");
+    await inventoryAccessory(0, "Estuche").check();
     await page.locator("#f-quantity").fill("3");
     await page.locator("#f-quantity").blur();
     assert.equal(await page.locator("[data-unit-id][open]").count(), 3);
+    assert.equal(await inventoryAccessory(0, "Estuche").isChecked(), true);
+    assert.equal(await inventoryAccessory(1, "Estuche").isChecked(), false);
     for (let i = 0; i < 3; i++) {
       const editor = page.locator("[data-unit-id]").nth(i);
       if (!(await editor.evaluate((el) => el.open))) await editor.locator("summary").click();
@@ -91,8 +96,40 @@ try {
     assert.equal(saved.inventory[0].units[1].location, "Maleta 2");
     assert.equal(saved.inventory[0].units[2].status, "mantenimiento");
     assert.deepEqual(saved.inventory[0].accessories.map((entry) => entry.name), ["Estuche", "Adaptador"]);
+    assert.equal(saved.inventory[0].units[0].accessoryChecks[saved.inventory[0].accessories[0].id], true);
     await nav("Inventario");
     await page.getByText("2 de 3 unidades disponibles").waitFor();
+  });
+
+  await step("el checklist del material conserva marcas independientes por unidad", async () => {
+    await page.getByRole("button", { name: "Editar SanDisk 64 GB" }).click();
+    assert.equal(await inventoryAccessory(0, "Estuche").isChecked(), true);
+    await inventoryAccessory(1, "Adaptador").check();
+    await page.locator("[data-add-unit]").click();
+    assert.equal(await page.locator(".inventory-accessory-group").count(), 4);
+    assert.equal(await inventoryAccessory(1, "Adaptador").isChecked(), true);
+    assert.equal(await inventoryAccessory(3, "Adaptador").isChecked(), false);
+    await page.locator("[data-unit-id]").nth(3).getByRole("button", { name: "Eliminar esta unidad" }).click();
+    assert.equal(await page.locator(".inventory-accessory-group").count(), 3);
+    await page.locator("#f-accessories").fill("Estuche\nAdaptador\nTapa");
+    assert.equal(await inventoryAccessory(1, "Adaptador").isChecked(), true);
+    assert.equal(await inventoryAccessory(0, "Tapa").isChecked(), false);
+    await page.locator("#f-accessories").fill("Estuche\nAdaptador");
+    await noOverflow();
+    await shot("checklist-material");
+    await page.getByRole("button", { name: "Guardar cambios" }).click();
+    await toast("Material actualizado");
+    await page.reload();
+    await nav("Inventario");
+    await page.getByRole("button", { name: "Editar SanDisk 64 GB" }).click();
+    assert.equal(await inventoryAccessory(0, "Estuche").isChecked(), true);
+    assert.equal(await inventoryAccessory(0, "Adaptador").isChecked(), false);
+    assert.equal(await inventoryAccessory(1, "Adaptador").isChecked(), true);
+    await inventoryAccessory(1, "Adaptador").uncheck();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Editar SanDisk 64 GB" }).click();
+    assert.equal(await inventoryAccessory(1, "Adaptador").isChecked(), true);
+    await page.keyboard.press("Escape");
   });
 
   await step("rechaza seriales repetidos dentro del mismo producto", async () => {
@@ -107,6 +144,10 @@ try {
   });
 
   await step("combina serial, ubicación, estado y condición de la misma unidad", async () => {
+    await page.locator("[data-category-filter]").selectOption("flashes");
+    assert.equal(await page.locator(".item-row").count(), 0);
+    await page.locator("[data-category-filter]").selectOption("memorias");
+    assert.equal(await page.locator(".item-row").count(), 1);
     await page.locator("[data-search]").fill("SD-1");
     await page.locator("[data-condition-filter]").selectOption("Excelente");
     assert.equal(await page.locator(".item-row").count(), 0);
@@ -160,7 +201,7 @@ try {
 
   await step("el inventario muestra y busca la maleta asignada en la producción", async () => {
     await nav("Inventario");
-    await page.locator("[data-category=todos]").click();
+    await page.locator("[data-category-filter]").selectOption("todos");
     const memory = page.locator(".item-row", { hasText: "SanDisk" });
     assert.match(await memory.locator(".item-tags").textContent(), /Maleta A/);
     assert.match(await memory.locator(".item-tags").textContent(), /Maleta B/);
@@ -209,7 +250,7 @@ try {
     assert.equal(units[1].status, "perdido");
     assert.equal(units[2].status, "mantenimiento");
     await nav("Inventario");
-    await page.locator("[data-category=todos]").click();
+    await page.locator("[data-category-filter]").selectOption("todos");
     await page.locator(".item-row", { hasText: "SanDisk" }).locator("summary").click();
     await noOverflow();
     await shot("inventario");
