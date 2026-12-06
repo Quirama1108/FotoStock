@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "node tests/server.mjs",
-    "test": "node tests/smoke.mjs"
+    "test": "node tests/smoke.mjs && node tests/units.mjs"
   },
   "devDependencies": {
     "playwright-core": "1.64.1"

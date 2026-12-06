@@ -8,6 +8,19 @@
 > - **Respaldo:** pestaña *Respaldo* → Exportar/Importar JSON. Los datos viven solo en ese dispositivo; respalda de vez en cuando.
 > - Al publicar una versión nueva, sube el número de `CACHE` en `sw.js` para que los teléfonos la actualicen.
 
+### Unidades individuales en la versión móvil
+
+- Cada producto conserva una sola ficha con nombre, categoría, descripción y notas comunes. Dentro se registran sus unidades, cada una con identificador, serial/placa, ubicación, estado, condición, notas y préstamo propios. El total corresponde a las unidades registradas.
+- En el inventario, **Ver unidades** despliega los detalles. La búsqueda y los filtros de estado y condición se aplican a la misma unidad.
+- En **Elegir material**, filtra por categoría o busca por nombre, serial, identificador o ubicación. Despliega el producto y marca las unidades concretas; cambiar de filtro conserva la selección. Una unidad reservada en otra producción abierta, prestada, extraviada o en mantenimiento no puede añadirse.
+- Al indicar una cantidad pequeña (hasta cinco), los bloques de las unidades se muestran abiertos con sus campos. **+ Agregar unidad** permite registrarlas una a una.
+- **Accesorios incluidos** es opcional: escribe un nombre por línea (hasta 100). Se muestra lo que incluye el producto en el inventario. Cada producción conserva su propia copia de esa lista por unidad, para mantener el historial si después cambia la ficha. Los accesorios se pueden comprobar individualmente en salida y regreso; los no marcados en salida no se exigen al regreso. Los porcentajes incluyen los accesorios y, al finalizar, se avisa de los pendientes sin marcar todo el equipo como extraviado.
+- Al seleccionar una unidad, **Maleta para esta producción** permite indicar dónde va. Se propone la ubicación habitual y se puede cambiar o dejar vacía. El selector y el checklist tienen filtros por maleta, incluida **Sin maleta asignada**. El resumen muestra las unidades previstas, las que salieron, las que regresaron y los accesorios pendientes. Mientras esté asignada a una producción abierta, el inventario muestra el nombre de esa maleta en lugar de «En paquete», y la búsqueda también la encuentra. La ubicación habitual permanece guardada por separado.
+- Los checklists de salida y regreso son individuales. Al finalizar, solo las unidades que salieron y no regresaron quedan extraviadas. Las unidades vinculadas a producciones no pueden eliminarse desde el editor, para conservar su historial.
+- Los respaldos nuevos usan `version: 2` e incluyen las unidades y sus asignaciones. Se siguen admitiendo los respaldos anteriores. No se necesita cambiar IndexedDB ni conectar un backend.
+- En datos anteriores, el serial existente se conserva en la primera unidad; las restantes no reciben seriales inventados y aparecen con un aviso para revisar los datos heredados. Una producción antigua con varias unidades de un producto queda **Pendiente de identificar**. En producciones abiertas hay que elegir las unidades antes de finalizar; se conservan las marcas anteriores de salida y regreso. Las producciones ya finalizadas conservan el registro por cantidades y el aviso de que sus seriales no fueron registrados.
+- `npm test` ejecuta las pruebas generales y las de unidades, reservas, regresos parciales y migración. Con `DESKTOP=1` usa una ventana de escritorio; `SHOTS=<carpeta>` guarda capturas.
+
 FotoStock es una aplicacion web para administrar inventario de material fotografico, preparar paquetes para producciones y validar checklist de salida/regreso. El proyecto fue desarrollado como entrega de Cloud Computing y despliega una solucion funcional combinando frontend estatico, backend serverless, persistencia, redes, seguridad, observabilidad y estimacion de costos.
 
 ## Demo

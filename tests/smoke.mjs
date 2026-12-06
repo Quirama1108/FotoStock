@@ -51,8 +51,9 @@ const noHorizontalScroll = async (where) =>
 async function addItem(fields, { again = false } = {}) {
   if (!(await page.locator("[data-item-form]").count())) await page.getByRole("button", { name: "+ Material" }).first().click();
   for (const [name, value] of Object.entries(fields)) {
-    const input = page.locator(`[data-item-form] [name=${name}]`);
+    const input = page.locator(`[data-item-form] [name=${name}]`).first();
     (await input.evaluate((el) => el.tagName)) === "SELECT" ? await input.selectOption(value) : await input.fill(value);
+    if (name === "quantity") await input.blur();
   }
   await page.getByRole("button", { name: again ? "Guardar y agregar otro" : "Guardar", exact: true }).click();
 }
@@ -169,7 +170,7 @@ try {
 
   await step("préstamo: se resalta y se puede devolver", async () => {
     await page.locator(".item-row", { hasText: "Flash Godox" }).getByRole("button", { name: /Editar/ }).click();
-    await page.locator("[name=loan_to]").fill("Juan Pérez");
+    await page.locator("[name=loan_to]").first().fill("Juan Pérez");
     await page.getByRole("button", { name: "Guardar cambios" }).click();
     await page.locator(".item-row.is-loaned", { hasText: "Prestado a Juan Pérez" }).waitFor();
     await nav("Panel");
@@ -184,30 +185,34 @@ try {
     await page.locator("[data-package-form] [name=name]").fill("Boda <b>campestre</b>");
     await page.getByRole("button", { name: "Crear y elegir material" }).click();
     await page.locator("[data-pick-search]").fill("lente");
-    await expectCount(page.locator(".selectable:not([hidden])"), 1);
+    await expectCount(page.locator(".selectable:visible"), 1);
     await page.locator("[data-pick-search]").fill("");
-    await page.locator(".selectable", { hasText: "Lente 50mm" }).locator("input[type=checkbox]").check();
-    await page.locator(".selectable", { hasText: "Flash Godox" }).locator("input[type=checkbox]").check();
-    await page.locator(".selectable", { hasText: "Flash Godox" }).locator("input[type=number]").fill("2");
+    await page.locator(".pick-group", { hasText: "Lente 50mm" }).locator("input[type=checkbox]").check();
+    const flashes = page.locator(".pick-group", { hasText: "Flash Godox" });
+    await flashes.locator("summary").click();
+    await flashes.locator("input[type=checkbox]").nth(0).check();
+    await flashes.locator("input[type=checkbox]").nth(1).check();
     await shot("04-elegir-material");
     await page.getByRole("button", { name: "Guardar material" }).click();
-    await page.locator(".check-row", { hasText: "Flash Godox ×2" }).waitFor();
+    await expectCount(page.locator(".check-row", { hasText: "Flash Godox" }), 2);
 
     await page.locator(".check-row", { hasText: "Lente 50mm" }).click();
-    await page.locator(".check-row", { hasText: "Flash Godox" }).click();
-    await expectCount(page.locator(".check-row.is-checked"), 2);
+    await page.locator(".check-row", { hasText: "Flash Godox" }).nth(0).click();
+    await page.locator(".check-row", { hasText: "Flash Godox" }).nth(1).click();
+    await expectCount(page.locator(".check-row.is-checked"), 3);
     await page.getByRole("button", { name: "Regreso" }).click();
     await page.locator(".check-row", { hasText: "Lente 50mm" }).click();
+    await page.locator(".check-row", { hasText: "Flash Godox" }).nth(0).click();
     await shot("05-checklist-regreso");
 
     await nav("Inventario");
-    assert.equal(await page.locator(".item-row", { hasText: "Lente 50mm" }).locator(".tag.blue").textContent(), "En paquete");
+    assert.equal(await page.locator(".item-row", { hasText: "Lente 50mm" }).locator(".item-tags .tag.blue").textContent(), "Maleta 1");
     await nav("Producciones");
     await page.getByRole("button", { name: "Finalizar producción" }).click();
-    await expectToast(/1 equipos por revisar/);
+    await expectToast(/1 unidad por revisar/);
     await nav("Inventario");
-    assert.equal(await page.locator(".item-row", { hasText: "Flash Godox" }).locator(".tag.danger").textContent(), "Extraviado");
-    assert.equal(await page.locator(".item-row", { hasText: "Lente 50mm" }).locator(".tag.success").textContent(), "Disponible");
+    assert.equal(await page.locator(".item-row", { hasText: "Flash Godox" }).locator(".item-tags .tag.danger").textContent(), "Extraviado");
+    assert.equal(await page.locator(".item-row", { hasText: "Lente 50mm" }).locator(".item-tags .tag.success").textContent(), "Disponible");
   });
 
   await step("duplicar producción reutiliza el material con checklist limpio", async () => {
@@ -268,7 +273,7 @@ try {
     await nav("Inventario");
     // 3 originales + "42" saneado + copia con id duplicado (recibe id nuevo).
     await expectCount(page.locator(".item-row"), 5);
-    assert.equal(await page.locator(".item-row", { hasText: "42" }).locator(".tag.success").textContent(), "Disponible");
+    assert.equal(await page.locator(".item-row", { hasText: "42" }).locator(".item-tags .tag.success").textContent(), "Disponible");
   });
 
   await step("abre sin internet (service worker)", async () => {

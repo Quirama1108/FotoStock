@@ -24,13 +24,13 @@ const baseCategories = [
 // Where items land when their category is deleted. Never offered in the form.
 const UNCATEGORIZED = { id: "sin-categoria", label: "Sin categoría" };
 
-// Only these are stored; "paquete" and "prestado" are derived (see displayStatus).
+// Only these are stored; "paquete" and "prestado" are derived per unit.
 const manualStatuses = ["disponible", "mantenimiento", "perdido"];
 const conditions = ["Excelente", "Muy bueno", "Bueno", "Revision"];
 
 const statusLabels = {
   disponible: "Disponible",
-  paquete: "En paquete",
+  paquete: "En producción",
   prestado: "Prestado",
   mantenimiento: "Mantenimiento",
   perdido: "Extraviado",
@@ -71,6 +71,7 @@ const state = {
     search: "",
     statusFilter: "todos",
     conditionFilter: "todos",
+    packageBagFilter: "todos",
   },
 };
 
@@ -168,25 +169,46 @@ function normalizeData(raw) {
   hiddenCategories.forEach((id) => categoryIds.delete(id));
   const seen = new Set();
 
+  const unitIds = new Set();
   const inventory = (Array.isArray(raw.inventory) ? raw.inventory : [])
     .filter((item) => item && typeof item === "object" && str(item.name))
     .map((item) => {
       let id = str(item.id, 64);
       if (!id || seen.has(id)) id = uid();
       seen.add(id);
+      const legacy = !Array.isArray(item.units) || !item.units.length;
+      const source = legacy
+        ? Array.from({ length: Math.min(Math.max(Math.trunc(Number(item.quantity)) || 1, 1), 9999) }, (_, i) => ({
+            ...item, id: `${id}-u-${i + 1}`, serial: i === 0 ? item.serial : "", needs_review: i > 0,
+          }))
+        : item.units.slice(0, 9999);
+      const units = source.map((value, i) => {
+        const unit = value && typeof value === "object" ? value : {};
+        let unitId = str(unit.id, 100);
+        if (!unitId || unitIds.has(unitId)) unitId = uid();
+        unitIds.add(unitId);
+        return {
+          id: unitId,
+          label: str(unit.label, 80) || `Unidad ${i + 1}`,
+          serial: str(unit.serial, 80),
+          location: str(unit.location, 120),
+          status: manualStatuses.includes(unit.status) ? unit.status : "disponible",
+          condition: conditions.includes(unit.condition) ? unit.condition : "Bueno",
+          loan_to: str(unit.loan_to, 120),
+          loan_since: isoDate(unit.loan_since),
+          notes: str(unit.notes, 2000),
+          needs_review: unit.needs_review === true,
+        };
+      });
       return {
         id,
         name: str(item.name, 120),
         category: categoryIds.has(item.category) ? item.category : UNCATEGORIZED.id,
         description: str(item.description, 2000),
-        quantity: Math.min(Math.max(Math.trunc(Number(item.quantity)) || 1, 1), 9999),
-        serial: str(item.serial, 80),
-        location: str(item.location, 120),
-        status: manualStatuses.includes(item.status) ? item.status : "disponible",
-        condition: conditions.includes(item.condition) ? item.condition : "Bueno",
+        accessories: normalizeAccessories(item.accessories),
+        quantity: units.length,
+        units,
         notes: str(item.notes, 2000),
-        loan_to: str(item.loan_to, 120),
-        loan_since: isoDate(item.loan_since),
         created_at: str(item.created_at, 40) || now,
         updated_at: str(item.updated_at, 40) || now,
       };
@@ -195,11 +217,55 @@ function normalizeData(raw) {
   const packages = (Array.isArray(raw.packages) ? raw.packages : [])
     .filter((pkg) => pkg && typeof pkg === "object" && str(pkg.name))
     .map((pkg) => {
-      const items = [...new Set((Array.isArray(pkg.items) ? pkg.items : []).map(String))].filter((id) =>
+      const oldItems = [...new Set((Array.isArray(pkg.items) ? pkg.items : []).map(String))].filter((id) =>
         seen.has(id),
       );
-      const checks = (mode) =>
-        Object.fromEntries(items.filter((id) => pkg.checklist?.[mode]?.[id] === true).map((id) => [id, true]));
+      const selectedUnits = [];
+      const pendingUnits = {};
+      const checklist = { salida: {}, regreso: {} };
+      const current = Array.isArray(pkg.selectedUnits);
+      if (current) selectedUnits.push(...new Set(pkg.selectedUnits.map(String).filter((id) => unitIds.has(id))));
+      for (const id of oldItems) {
+        const item = inventory.find((entry) => entry.id === id);
+        const pending = current ? pkg.pendingUnits?.[id] : null;
+        if (current && !pending) continue;
+        if (!current && item.units.length === 1) {
+          const unitId = item.units[0].id;
+          selectedUnits.push(unitId);
+          for (const mode of ["salida", "regreso"]) {
+            if (pkg.checklist?.[mode]?.[id] === true) checklist[mode][unitId] = true;
+          }
+        } else {
+          pendingUnits[id] = {
+            quantity: Math.min(Math.max(Math.trunc(Number(pending?.quantity ?? pkg.units?.[id])) || item.quantity, 1), item.quantity),
+            salida: (pending?.salida ?? pkg.checklist?.salida?.[id]) === true,
+            regreso: (pending?.regreso ?? pkg.checklist?.regreso?.[id]) === true,
+          };
+        }
+      }
+      if (current) for (const unitId of selectedUnits) {
+        for (const mode of ["salida", "regreso"]) {
+          if (pkg.checklist?.[mode]?.[unitId] === true) checklist[mode][unitId] = true;
+        }
+      }
+      for (const unitId of Object.keys(checklist.regreso)) {
+        if (!checklist.salida[unitId]) delete checklist.regreso[unitId];
+      }
+      const items = inventory.filter((item) => pendingUnits[item.id] || item.units.some((unit) => selectedUnits.includes(unit.id))).map((item) => item.id);
+      const bags = Object.fromEntries(selectedUnits.map((id) => {
+        const unit = inventory.flatMap((item) => item.units).find((entry) => entry.id === id);
+        return [id, bagName(pkg.bags?.[id] ?? unit.location)];
+      }));
+      const accessories = Object.fromEntries(selectedUnits.map((id) => [id, normalizeAccessories(pkg.accessories?.[id])]));
+      const accessoryChecks = { salida: {}, regreso: {} };
+      for (const id of selectedUnits) {
+        for (const mode of ["salida", "regreso"]) {
+          accessoryChecks[mode][id] = Object.fromEntries(accessories[id].filter((accessory) =>
+            checklist.salida[id] && pkg.accessoryChecks?.[mode]?.[id]?.[accessory.id] === true &&
+            (mode === "salida" || pkg.accessoryChecks?.salida?.[id]?.[accessory.id] === true)
+          ).map((accessory) => [accessory.id, true]));
+        }
+      }
       return {
         id: str(pkg.id, 64) || uid(),
         name: str(pkg.name, 120),
@@ -207,10 +273,12 @@ function normalizeData(raw) {
         date: isoDate(pkg.date || pkg.session_date),
         notes: str(pkg.notes, 2000),
         items,
-        units: Object.fromEntries(
-          items.filter((id) => Number(pkg.units?.[id]) >= 1).map((id) => [id, Math.min(Math.trunc(Number(pkg.units[id])), 9999)]),
-        ),
-        checklist: { salida: checks("salida"), regreso: checks("regreso") },
+        selectedUnits,
+        pendingUnits,
+        checklist,
+        bags,
+        accessories,
+        accessoryChecks,
         closed_at: str(pkg.closed_at, 40) || null,
         created_at: str(pkg.created_at, 40) || now,
       };
@@ -227,10 +295,84 @@ function normalizeData(raw) {
 
 // ---------- Derived data ----------
 
-function displayStatus(item) {
-  if (item.loan_to) return "prestado";
-  if (item.status !== "disponible") return item.status;
-  return openPackages().some((pkg) => pkg.items.includes(item.id)) ? "paquete" : "disponible";
+function normalizeAccessories(values) {
+  const seen = new Set();
+  const ids = new Set();
+  return (Array.isArray(values) ? values : []).slice(0, 100).flatMap((value) => {
+    const name = String(typeof value === "string" ? value : value?.name || "").trim().slice(0, 120);
+    const key = name.toLowerCase();
+    if (!name || seen.has(key)) return [];
+    seen.add(key);
+    let id = typeof value?.id === "string" && value.id.length > 0 && value.id.length <= 100 ? value.id : uid();
+    if (ids.has(id)) id = uid();
+    ids.add(id);
+    return [{ id, name }];
+  });
+}
+
+function bagName(value) {
+  return String(value ?? "").trim().replace(/\s+/g, " ").slice(0, 120);
+}
+
+function bagKey(value) {
+  return value ? `bag:${bagName(value).toLowerCase()}` : "sin-maleta";
+}
+
+function bagOptions(values, selected = "todos") {
+  const names = new Map(values.filter(Boolean).map((value) => [bagKey(value), value]));
+  return `<option value="todos">Todas las maletas</option><option value="sin-maleta" ${selected === "sin-maleta" ? "selected" : ""}>Sin maleta asignada</option>` +
+    [...names].sort((a, b) => a[1].localeCompare(b[1], "es")).map(([key, name]) => `<option value="${esc(key)}" ${selected === key ? "selected" : ""}>${esc(name)}</option>`).join("");
+}
+
+function activeAssignment(unit) {
+  return openPackages().find((pkg) => pkg.selectedUnits.includes(unit.id));
+}
+
+function currentLocation(unit) {
+  const pkg = activeAssignment(unit);
+  return pkg ? pkg.bags[unit.id] || "" : unit.location;
+}
+
+function unitStatusLabel(unit, item) {
+  const status = unitStatus(unit, item);
+  return status === "paquete" ? (activeAssignment(unit) ? currentLocation(unit) || "Sin maleta asignada" : "Pendiente de identificar") : statusLabels[status];
+}
+
+function missingAccessories(pkg) {
+  return pkg.selectedUnits.flatMap((id) => (pkg.accessories[id] || []).filter((accessory) =>
+    pkg.checklist.salida[id] && pkg.accessoryChecks.salida[id]?.[accessory.id] && !pkg.accessoryChecks.regreso[id]?.[accessory.id]
+  ).map((accessory) => ({ unitId: id, name: accessory.name })));
+}
+
+function unitStatus(unit, item, exceptPackageId) {
+  if (unit.loan_to) return "prestado";
+  if (unit.status !== "disponible") return unit.status;
+  // Two legacy lists may mention the same product without identifying units.
+  // Resolve them one at a time, enforcing every assignment already identified.
+  const resolving = exceptPackageId && state.packages.find((pkg) => pkg.id === exceptPackageId)?.pendingUnits[item.id];
+  return openPackages().some((pkg) => pkg.id !== exceptPackageId &&
+    (pkg.selectedUnits.includes(unit.id) || (!resolving && pkg.pendingUnits[item.id]))) ? "paquete" : "disponible";
+}
+
+function unitById(id) {
+  for (const item of state.inventory) {
+    const unit = item.units.find((entry) => entry.id === id);
+    if (unit) return { item, unit };
+  }
+  return null;
+}
+
+function unitName(unit) {
+  return unit.serial || unit.label;
+}
+
+function syncPackageItems(pkg) {
+  pkg.items = state.inventory.filter((item) => pkg.pendingUnits[item.id] ||
+    item.units.some((unit) => pkg.selectedUnits.includes(unit.id))).map((item) => item.id);
+}
+
+function packageSize(pkg) {
+  return pkg.selectedUnits.length + Object.values(pkg.pendingUnits).reduce((sum, pending) => sum + pending.quantity, 0);
 }
 
 function openPackages() {
@@ -245,13 +387,18 @@ function getPackage() {
 
 // Return checklist only covers what actually left at salida.
 function checklistItems(pkg, mode) {
-  return mode === "salida" ? pkg.items : pkg.items.filter((id) => pkg.checklist.salida[id]);
+  return mode === "salida" ? pkg.selectedUnits : pkg.selectedUnits.filter((id) => pkg.checklist.salida[id]);
 }
 
 function packageProgress(pkg, mode) {
   const items = checklistItems(pkg, mode);
+  if (Object.keys(pkg.pendingUnits).length) return 0;
   if (!items.length) return 0;
-  return Math.round((items.filter((id) => pkg.checklist[mode][id]).length / items.length) * 100);
+  const accessories = items.flatMap((id) => (pkg.accessories[id] || [])
+    .filter((accessory) => mode === "salida" || pkg.accessoryChecks.salida[id]?.[accessory.id])
+    .map((accessory) => Boolean(pkg.accessoryChecks[mode][id]?.[accessory.id])));
+  const done = items.filter((id) => pkg.checklist[mode][id]).length + accessories.filter(Boolean).length;
+  return Math.round((done / (items.length + accessories.length)) * 100);
 }
 
 function needsBackup() {
@@ -263,11 +410,6 @@ function needsBackup() {
 
 function inventoryById(id) {
   return state.inventory.find((item) => item.id === id);
-}
-
-// Units taken to a production; defaults to all of them and never exceeds what exists.
-function unitsIn(pkg, item) {
-  return Math.min(pkg.units[item.id] || item.quantity, item.quantity);
 }
 
 function qty(item) {
@@ -373,11 +515,13 @@ function renderBackupBanner() {
 
 function renderDashboard() {
   const counts = state.inventory.reduce((acc, item) => {
-    const status = displayStatus(item);
-    acc[status] = (acc[status] || 0) + 1;
+    item.units.forEach((unit) => {
+      const status = unitStatus(unit, item);
+      acc[status] = (acc[status] || 0) + 1;
+    });
     return acc;
   }, {});
-  const loaned = state.inventory.filter((item) => item.loan_to);
+  const loaned = state.inventory.flatMap((item) => item.units.filter((unit) => unit.loan_to).map((unit) => ({ item, unit })));
   const pkg = openPackages()[0];
 
   return `
@@ -389,7 +533,7 @@ function renderDashboard() {
     )}
     ${renderBackupBanner()}
     <section class="grid stats-grid">
-      ${renderMetric("Total", state.inventory.length, "todos")}
+      ${renderMetric("Total unidades", state.inventory.reduce((sum, item) => sum + item.units.length, 0), "todos")}
       ${renderMetric("Disponible", counts.disponible || 0, "disponible")}
       ${renderMetric("En paquete", counts.paquete || 0, "paquete")}
       ${renderMetric("Prestado", counts.prestado || 0, "prestado")}
@@ -461,14 +605,14 @@ function renderMetric(label, value, status) {
   `;
 }
 
-function renderLoanRow(item) {
+function renderLoanRow({ item, unit }) {
   return `
     <div class="compact-row loan-row">
       <span>
-        <strong>${esc(item.name)}</strong>
-        <div class="small">${esc(item.loan_to)}${item.loan_since ? ` · ${daysAgo(item.loan_since)}` : ""}</div>
+        <strong>${esc(item.name)} · ${esc(unitName(unit))}</strong>
+        <div class="small">${esc(unit.loan_to)}${unit.loan_since ? ` · ${daysAgo(unit.loan_since)}` : ""}</div>
       </span>
-      <button class="button" data-return-loan="${esc(item.id)}">Devuelto</button>
+      <button class="button" data-return-loan="${esc(unit.id)}">Devuelto</button>
     </div>
   `;
 }
@@ -504,17 +648,9 @@ function renderInventoryView() {
 }
 
 function renderInventoryRows() {
-  const search = state.ui.search.trim().toLowerCase();
   const rows = state.inventory.filter((item) => {
     const matchesCategory = state.ui.category === "todos" || item.category === state.ui.category;
-    const matchesSearch =
-      !search ||
-      [item.name, item.description, item.serial, item.location, item.notes, item.loan_to].some((value) =>
-        value.toLowerCase().includes(search),
-      );
-    const matchesStatus = state.ui.statusFilter === "todos" || displayStatus(item) === state.ui.statusFilter;
-    const matchesCondition = state.ui.conditionFilter === "todos" || item.condition === state.ui.conditionFilter;
-    return matchesCategory && matchesSearch && matchesStatus && matchesCondition;
+    return matchesCategory && item.units.some((unit) => matchesUnitFilters(item, unit));
   });
 
   if (!state.inventory.length) return `<div class="card empty">Aún no hay material registrado.</div>`;
@@ -522,25 +658,51 @@ function renderInventoryRows() {
   return rows.map(renderItemRow).join("");
 }
 
+function matchesUnitFilters(item, unit) {
+  const search = state.ui.search.trim().toLowerCase();
+  return (!search || [item.name, item.description, item.notes, ...item.accessories.map((accessory) => accessory.name), unit.label, unit.serial, unit.location, currentLocation(unit), unit.loan_to, unit.notes]
+    .some((value) => value.toLowerCase().includes(search))) &&
+    (state.ui.statusFilter === "todos" || unitStatus(unit, item) === state.ui.statusFilter) &&
+    (state.ui.conditionFilter === "todos" || unit.condition === state.ui.conditionFilter);
+}
+
 function renderItemRow(item) {
-  const status = displayStatus(item);
-  const details = [categoryById(item.category).label, item.serial, item.location].filter(Boolean).map(esc).join(" · ");
+  const available = item.units.filter((unit) => unitStatus(unit, item) === "disponible").length;
+  const loaned = item.units.filter((unit) => unit.loan_to);
+  const tags = new Map(item.units.map((unit) => [unitStatusLabel(unit, item), unitStatus(unit, item)]));
+  const unit = item.units[0];
+  const details = [categoryById(item.category).label, item.quantity === 1 && unit.serial, item.quantity === 1 && currentLocation(unit)].filter(Boolean).map(esc).join(" · ");
   return `
-    <article class="card item-row ${item.loan_to ? "is-loaned" : ""}" data-peek-item="${esc(item.id)}">
+    <article class="card item-row ${loaned.length ? "is-loaned" : ""}" data-peek-item="${esc(item.id)}">
       <div class="item-title">
         <strong>${esc(item.name)}${qty(item)}</strong>
         <span>${details}</span>
-        ${item.loan_to ? `<span class="loan-line">Prestado a ${esc(item.loan_to)}${item.loan_since ? ` · ${daysAgo(item.loan_since)}` : ""}</span>` : ""}
+        <span>${available} de ${item.quantity} ${item.quantity === 1 ? "unidad disponible" : "unidades disponibles"}</span>
+        ${item.accessories.length ? `<span class="included-accessories"><b>Incluye:</b> ${item.accessories.map((accessory) => esc(accessory.name)).join(" · ")}</span>` : ""}
+        ${loaned.map((unit) => `<span class="loan-line">${esc(unitName(unit))} · Prestado a ${esc(unit.loan_to)}</span>`).join("")}
       </div>
       <div class="item-tags">
-        <span class="tag ${statusClass[status]}">${statusLabels[status]}</span>
-        <span class="tag">${esc(item.condition)}</span>
-        ${item.loan_to ? `<button class="button compact" data-return-loan="${esc(item.id)}">${icon("back")} Devuelto</button>` : ""}
+        ${[...tags].map(([label, status]) => `<span class="tag ${statusClass[status]}">${esc(label)}</span>`).join("")}
+        ${item.quantity === 1 ? `<span class="tag">${esc(unit.condition)}</span>` : ""}
       </div>
       <div class="actions">
         <button class="button icon-only" aria-label="Editar ${esc(item.name)}" data-edit-item="${esc(item.id)}">${icon("edit")}</button>
         <button class="button icon-only danger" aria-label="Eliminar ${esc(item.name)}" data-delete-item="${esc(item.id)}">${icon("trash")}</button>
       </div>
+      <details class="item-units">
+        <summary>Ver unidades (${item.quantity})</summary>
+        ${item.units.filter((unit) => state.ui.view !== "inventory" || matchesUnitFilters(item, unit)).map((unit) => `
+          <div class="unit-line">
+            <div><strong>${esc(unitName(unit))}</strong>
+              <div class="small">${esc(currentLocation(unit) || "Sin ubicación / maleta")} · ${esc(unit.condition)}</div>
+              ${activeAssignment(unit) && unit.location ? `<div class="small">Ubicación habitual: ${esc(unit.location)}</div>` : ""}
+              ${unit.needs_review ? `<div class="small">Revisar datos de esta unidad</div>` : ""}
+              ${unit.notes ? `<div class="small">${esc(unit.notes)}</div>` : ""}
+            </div>
+            <span class="tag ${statusClass[unitStatus(unit, item)]}">${esc(unitStatusLabel(unit, item))}</span>
+            ${unit.loan_to ? `<button class="button compact" data-return-loan="${esc(unit.id)}">Devuelto</button>` : ""}
+          </div>`).join("")}
+      </details>
     </article>
   `;
 }
@@ -549,16 +711,14 @@ function renderPeek(item) {
   const details = [
     ["Categoría", categoryById(item.category).label],
     ["Unidades", item.quantity],
-    ["Serial", item.serial],
-    ["Ubicación", item.location],
-    ["Estado", statusLabels[displayStatus(item)]],
-    ["Condición", item.condition],
-    ["Prestado a", item.loan_to],
+    ["Disponibles", item.units.filter((unit) => unitStatus(unit, item) === "disponible").length],
   ].filter(([, value]) => value);
   return `
     <strong>${esc(item.name)}</strong>
     <p>${item.description ? esc(item.description) : `<span class="small">Sin descripción.</span>`}</p>
     <dl>${details.map(([label, value]) => `<dt>${label}</dt><dd>${esc(value)}</dd>`).join("")}</dl>
+    <p class="small">${item.units.map((unit) => `${esc(unitName(unit))} · ${esc(currentLocation(unit) || "Sin ubicación")} · ${esc(unitStatusLabel(unit, item))}`).join("<br>")}</p>
+    ${item.accessories.length ? `<p class="small"><b>Incluye:</b> ${item.accessories.map((accessory) => esc(accessory.name)).join(" · ")}</p>` : ""}
     ${item.notes ? `<p class="small"><b>Notas:</b> ${esc(item.notes)}</p>` : ""}
   `;
 }
@@ -579,7 +739,7 @@ function renderPackagesView() {
                       <button class="compact-row ${entry.id === pkg?.id ? "is-active" : ""}" data-select-package="${esc(entry.id)}">
                         <span>
                           <strong>${esc(entry.name)}</strong>
-                          <div class="small">${entry.date ? formatDate(entry.date) : "Sin fecha"} · ${entry.items.length} equipos</div>
+                          <div class="small">${entry.date ? formatDate(entry.date) : "Sin fecha"} · ${packageSize(entry)} ${packageSize(entry) === 1 ? "unidad" : "unidades"}</div>
                         </span>
                         ${entry.closed_at ? `<span class="tag">Finalizada</span>` : `<span class="small">${packageProgress(entry, "salida")}% / ${packageProgress(entry, "regreso")}%</span>`}
                       </button>
@@ -598,7 +758,8 @@ function renderPackagesView() {
 function renderPackageDetail(pkg) {
   const mode = state.ui.checklistMode;
   const closed = Boolean(pkg.closed_at);
-  const items = checklistItems(pkg, mode);
+  const bagFilter = state.ui.packageBagFilter;
+  const items = checklistItems(pkg, mode).filter((id) => bagFilter === "todos" || bagKey(pkg.bags[id]) === bagFilter);
   const done = items.filter((id) => pkg.checklist[mode][id]).length;
   const meta = [pkg.client, pkg.date && formatDate(pkg.date)].filter(Boolean).map(esc).join(" · ");
 
@@ -620,40 +781,83 @@ function renderPackageDetail(pkg) {
         ${renderProgress("Salida", pkg, "salida")}
         ${renderProgress("Regreso", pkg, "regreso")}
       </div>
+      ${pkg.selectedUnits.length ? `<div class="section bag-toolbar">
+        <label for="package-bag">Ver material por maleta</label>
+        <select id="package-bag" data-package-bag>${bagOptions(Object.values(pkg.bags), bagFilter)}</select>
+        ${renderBagSummary(pkg, bagFilter)}
+      </div>` : ""}
       <div class="section-header section">
         <div class="tabs">
           <button class="tab ${mode === "salida" ? "is-active" : ""}" data-check-mode="salida">Salida</button>
           <button class="tab ${mode === "regreso" ? "is-active" : ""}" data-check-mode="regreso">Regreso</button>
         </div>
-        <span class="small">${done} de ${items.length} marcados</span>
+        <span class="small">${done} de ${items.length} marcados${bagFilter !== "todos" ? " en esta maleta" : ""}</span>
       </div>
       <div class="checklist">
+        ${Object.entries(pkg.pendingUnits).map(([id, pending]) => `<div class="notice warning">
+          <strong>${esc(inventoryById(id)?.name)} ×${pending.quantity}</strong> · Pendiente de identificar.
+          <div class="small">Registro anterior: salida ${pending.salida ? "marcada" : "sin marcar"}, regreso ${pending.regreso ? "marcado" : "sin marcar"}.
+          ${closed ? "No se registraron los seriales en esta producción." : "Abre Elegir material para indicar qué unidades corresponden."}</div>
+        </div>`).join("")}
         ${
           items.length
             ? items
                 .map((id) => {
-                  const item = inventoryById(id);
-                  if (!item) return "";
+                  const entry = unitById(id);
+                  if (!entry) return "";
+                  const { item, unit } = entry;
                   const checked = Boolean(pkg.checklist[mode][id]);
-                  return `
+                  return `<div class="production-unit">
                     <label class="check-row ${checked ? "is-checked" : ""}">
-                      <input type="checkbox" data-check-item="${esc(item.id)}" ${checked ? "checked" : ""} ${closed ? "disabled" : ""} />
+                      <input type="checkbox" data-check-item="${esc(unit.id)}" ${checked ? "checked" : ""} ${closed ? "disabled" : ""} />
                       <span>
-                        <strong>${esc(item.name)}${item.quantity > 1 ? ` <span class="small">×${unitsIn(pkg, item)}</span>` : ""}</strong>
-                        <div class="small">${[categoryById(item.category).label, item.serial].filter(Boolean).map(esc).join(" · ")}</div>
+                        <strong>${esc(item.name)} · ${esc(unitName(unit))}</strong>
+                        <div class="small">${esc(categoryById(item.category).label)} · <b>${esc(pkg.bags[id] || "Sin maleta asignada")}</b></div>
                       </span>
                     </label>
-                  `;
+                    ${renderAccessoryChecklist(pkg, id, mode)}
+                  </div>`;
                 })
                 .join("")
             : `<div class="empty small-empty">${
+                bagFilter !== "todos" ? "No hay unidades para comprobar en esta maleta y esta etapa." :
                 mode === "salida" ? "Elige el material que vas a llevar." : "Marca primero el material que salió."
               }</div>`
         }
       </div>
+      ${closed && missingAccessories(pkg).length ? `<div class="notice warning section"><strong>Accesorios pendientes de regreso</strong>
+        <ul>${missingAccessories(pkg).map(({ unitId, name }) => `<li>${esc(unitById(unitId)?.item.name)} · ${esc(unitName(unitById(unitId).unit))}: ${esc(name)} · ${esc(pkg.bags[unitId] || "Sin maleta asignada")}</li>`).join("")}</ul>
+      </div>` : ""}
       ${closed ? "" : `<button class="button primary finish" data-finish-package="${esc(pkg.id)}">Finalizar producción</button>`}
     </section>
   `;
+}
+
+function renderBagSummary(pkg, filter) {
+  const bags = new Map(pkg.selectedUnits.map((id) => [bagKey(pkg.bags[id]), pkg.bags[id] || "Sin maleta asignada"]));
+  return `<div class="bag-summary">${[...bags].filter(([key]) => filter === "todos" || filter === key).map(([key, name]) => {
+    const units = pkg.selectedUnits.filter((id) => bagKey(pkg.bags[id]) === key);
+    const out = units.filter((id) => pkg.checklist.salida[id]);
+    const returned = out.filter((id) => pkg.checklist.regreso[id]);
+    const accessories = missingAccessories(pkg).filter((entry) => units.includes(entry.unitId)).length;
+    return `<div class="bag-summary-row"><strong>${esc(name)}</strong>
+      <span class="small">${units.length} ${units.length === 1 ? "unidad" : "unidades"} · Salida ${out.length}/${units.length} · Regreso ${returned.length}/${out.length}${accessories ? ` · ${accessories} ${accessories === 1 ? "accesorio" : "accesorios"} por regresar` : ""}</span></div>`;
+  }).join("")}</div>`;
+}
+
+function renderAccessoryChecklist(pkg, unitId, mode) {
+  const accessories = (pkg.accessories[unitId] || []).filter((accessory) => mode === "salida" || pkg.accessoryChecks.salida[unitId]?.[accessory.id]);
+  if (!accessories.length) return "";
+  const done = accessories.filter((accessory) => pkg.accessoryChecks[mode][unitId]?.[accessory.id]).length;
+  return `<details class="accessory-checklist" ${pkg.checklist.salida[unitId] ? "open" : ""}>
+    <summary>Accesorios: ${done} de ${accessories.length} ${mode === "salida" ? "incluidos" : "de regreso"}</summary>
+    ${mode === "salida" && !pkg.checklist.salida[unitId] ? `<p class="small">Marca la salida del equipo para comprobar sus accesorios.</p>` : ""}
+    ${accessories.map((accessory) => `<label class="accessory-row">
+      <input type="checkbox" data-check-accessory="${esc(accessory.id)}" data-unit="${esc(unitId)}"
+        ${pkg.accessoryChecks[mode][unitId]?.[accessory.id] ? "checked" : ""} ${pkg.closed_at || !pkg.checklist.salida[unitId] ? "disabled" : ""} />
+      <span>${esc(accessory.name)}</span>
+    </label>`).join("")}
+  </details>`;
 }
 
 function renderProgress(label, pkg, mode) {
@@ -721,12 +925,13 @@ function renderModalFrame(title, subtitle, body, formAttrs) {
 function renderItemModal(item) {
   const isEdit = Boolean(item);
   const category = item?.category || modal.category;
+  const units = item?.units || [newUnit(1)];
   const options = (values, current) =>
     values.map(([value, label]) => `<option value="${value}" ${current === value ? "selected" : ""}>${label}</option>`).join("");
 
   return renderModalFrame(
     isEdit ? "Editar material" : "Nuevo material",
-    "Solo el nombre es obligatorio.",
+    "Una ficha por producto. Cada unidad tiene sus propios datos.",
     `
       <div class="form-stack">
         <div class="split">
@@ -746,43 +951,20 @@ function renderItemModal(item) {
           <label for="f-description">Descripción</label>
           <textarea id="f-description" name="description" maxlength="2000" placeholder="Qué es: modelo, specs, accesorios incluidos">${esc(item?.description || "")}</textarea>
         </div>
-        <div class="split">
-          <div class="field">
-            <label for="f-quantity">Unidades</label>
-            <input id="f-quantity" name="quantity" type="number" min="1" max="9999" step="1" required value="${item?.quantity || 1}" />
+        <details class="accessories-editor" ${item?.accessories.length ? "open" : ""}>
+          <summary>Accesorios incluidos (opcional)</summary>
+          <div class="field"><label for="f-accessories">Un accesorio por línea</label>
+            <textarea id="f-accessories" name="accessories" maxlength="12100" placeholder="Tapa delantera&#10;Tapa trasera&#10;Parasol">${esc((item?.accessories || []).map((accessory) => accessory.name).join("\n"))}</textarea>
+            <p class="small">Agrega solo lo que necesites comprobar. Esta lista se aplica a cada unidad del producto.</p>
           </div>
-          <div class="field">
-            <label for="f-serial">Serial / placa</label>
-            <input id="f-serial" name="serial" maxlength="80" value="${esc(item?.serial || "")}" />
-          </div>
-        </div>
+        </details>
         <div class="field">
-          <label for="f-location">Ubicación</label>
-          <input id="f-location" name="location" maxlength="120" placeholder="Ej. Maleta 1" value="${esc(item?.location || "")}" />
+          <label for="f-quantity">Unidades</label>
+          <input id="f-quantity" name="quantity" type="number" min="1" max="9999" step="1" required data-unit-count value="${units.length}" />
+          <p class="small">Indica la cantidad y completa los datos de cada unidad. El serial es opcional; puedes usar una placa o un identificador propio.</p>
         </div>
-        <div class="split">
-          <div class="field">
-            <label for="f-status">Estado</label>
-            <select id="f-status" name="status">${options(manualStatuses.map((s) => [s, statusLabels[s]]), item?.status)}</select>
-          </div>
-          <div class="field">
-            <label for="f-condition">Condición</label>
-            <select id="f-condition" name="condition">${options(conditions.map((c) => [c, c]), item?.condition || "Bueno")}</select>
-          </div>
-        </div>
-        <fieldset class="loan-fields">
-          <legend>Préstamo</legend>
-          <div class="split">
-            <div class="field">
-              <label for="f-loan-to">Prestado a</label>
-              <input id="f-loan-to" name="loan_to" maxlength="120" placeholder="Vacío si lo tienes tú" value="${esc(item?.loan_to || "")}" />
-            </div>
-            <div class="field">
-              <label for="f-loan-since">Desde</label>
-              <input id="f-loan-since" name="loan_since" type="date" value="${esc(item?.loan_since || "")}" />
-            </div>
-          </div>
-        </fieldset>
+        <div class="unit-editors" data-unit-editors>${units.map((unit, i) => renderUnitEditor(unit, i, units.length <= 5)).join("")}</div>
+        <button class="button" type="button" data-add-unit>+ Agregar unidad</button>
         <div class="field">
           <label for="f-notes">Notas</label>
           <textarea id="f-notes" name="notes" maxlength="2000" placeholder="Observaciones: golpes, fallas, a quién se le compró...">${esc(item?.notes || "")}</textarea>
@@ -795,6 +977,36 @@ function renderItemModal(item) {
     `,
     `data-item-form data-id="${esc(item?.id || "")}"`,
   );
+}
+
+function newUnit(number) {
+  return { id: uid(), label: `Unidad ${number}`, serial: "", location: "", status: "disponible", condition: "Bueno", loan_to: "", loan_since: "", notes: "", needs_review: false };
+}
+
+function renderUnitEditor(unit, index, expand = false) {
+  const fieldId = (name) => `u-${unit.id}-${name}`;
+  const input = (name, label, max, placeholder = "", type = "text") => `<div class="field">
+    <label for="${esc(fieldId(name))}">${label}</label>
+    <input id="${esc(fieldId(name))}" name="${name}" type="${type}" ${type === "text" ? `maxlength="${max}"` : ""}
+      placeholder="${placeholder}" value="${esc(unit[name])}" />
+  </div>`;
+  const select = (name, label, entries) => `<div class="field"><label for="${esc(fieldId(name))}">${label}</label>
+    <select id="${esc(fieldId(name))}" name="${name}">${entries.map(([value, text]) => `<option value="${esc(value)}" ${unit[name] === value ? "selected" : ""}>${esc(text)}</option>`).join("")}</select></div>`;
+  return `<details class="unit-editor" data-unit-id="${esc(unit.id)}" ${index === 0 || expand ? "open" : ""}>
+    <summary><span data-unit-title>${esc(unitName(unit))}</span><span class="small">Editar datos</span></summary>
+    <div class="form-stack unit-editor-body">
+      ${unit.needs_review ? `<p class="notice warning">Unidad creada a partir de la cantidad anterior. Revisa sus datos antes de guardar.</p>` : ""}
+      <div class="split">${input("label", "Identificador", 80, "Ej. Unidad 1")}${input("serial", "Serial / placa", 80)}</div>
+      ${input("location", "Ubicación habitual / maleta", 120, "Ej. Maleta 1")}
+      <div class="split">${select("status", "Estado", manualStatuses.map((s) => [s, statusLabels[s]]))}${select("condition", "Condición", conditions.map((c) => [c, c]))}</div>
+      <fieldset class="loan-fields"><legend>Préstamo de esta unidad</legend><div class="split">
+        ${input("loan_to", "Prestado a", 120, "Vacío si lo tienes tú")}${input("loan_since", "Desde", 0, "", "date")}
+      </div></fieldset>
+      <div class="field"><label for="${esc(fieldId("notes"))}">Notas de la unidad</label>
+        <textarea id="${esc(fieldId("notes"))}" name="unit_notes" maxlength="2000">${esc(unit.notes)}</textarea></div>
+      <button class="button danger" type="button" data-remove-unit="${esc(unit.id)}">Eliminar esta unidad</button>
+    </div>
+  </details>`;
 }
 
 function renderPackageModal() {
@@ -831,40 +1043,60 @@ function renderPackageModal() {
 function renderPackageItemsModal() {
   const pkg = getPackage();
   if (!pkg) return "";
-  const selected = new Set(pkg.items);
+  const selected = new Set(pkg.selectedUnits);
+  const suggestedBags = [...new Set(state.inventory.flatMap((item) => item.units.map((unit) => unit.location))
+    .concat(state.packages.flatMap((entry) => Object.values(entry.bags))).filter(Boolean))];
 
   return renderModalFrame(
     "Material de la producción",
     esc(pkg.name),
     `
-      <input type="search" class="pick-search" data-pick-search placeholder="Filtrar material" />
+      <div class="picker-filters">
+        <input type="search" class="pick-search" data-pick-search placeholder="Buscar nombre, serial o ubicación" />
+        <select data-pick-category aria-label="Filtrar material por categoría"><option value="todos">Todas las categorías</option>
+          ${listedCategories().map((category) => `<option value="${esc(category.id)}">${esc(category.label)}</option>`).join("")}
+        </select>
+        <select data-pick-bag aria-label="Filtrar material por maleta">${bagOptions(state.inventory.flatMap((item) => item.units.map((unit) => pkg.bags[unit.id] ?? unit.location)))}</select>
+        <p class="small" data-pick-count>${selected.size} unidades seleccionadas</p>
+      </div>
+      <datalist id="bag-suggestions">${suggestedBags.map((bag) => `<option value="${esc(bag)}"></option>`).join("")}</datalist>
       <div class="selector-list">
         ${
           state.inventory.length
             ? state.inventory
                 .map((item) => {
-                  const status = displayStatus(item);
-                  const blocked = !selected.has(item.id) && !["disponible", "paquete"].includes(status);
-                  return `
-                    <label class="selectable ${blocked ? "is-blocked" : ""}" data-pick-text="${esc(`${item.name} ${item.serial} ${categoryById(item.category).label}`.toLowerCase())}">
-                      <input type="checkbox" name="items" value="${esc(item.id)}" ${selected.has(item.id) ? "checked" : ""} ${blocked ? "disabled" : ""} />
-                      <span>
-                        <strong>${esc(item.name)}${qty(item)}</strong>
-                        <div class="small">${[categoryById(item.category).label, item.serial].filter(Boolean).map(esc).join(" · ")}</div>
-                        ${
-                          item.quantity > 1
-                            ? `<div class="small units-pick">Llevar <input type="number" name="units-${esc(item.id)}" min="1" max="${item.quantity}" step="1" value="${unitsIn(pkg, item)}" aria-label="Unidades de ${esc(item.name)}" ${blocked ? "disabled" : ""} /> de ${item.quantity}</div>`
-                            : ""
-                        }
-                      </span>
-                      <span class="tag ${statusClass[status]}">${statusLabels[status]}</span>
-                    </label>
-                  `;
+                  const pending = pkg.pendingUnits[item.id];
+                  return `<details class="pick-group" data-pick-group data-pick-item="${esc(item.id)}" data-pick-category-id="${esc(item.category)}"
+                    ${item.quantity === 1 || pending || item.units.some((unit) => selected.has(unit.id)) ? "open" : ""}>
+                    <summary><span><strong>${esc(item.name)}${qty(item)}</strong>
+                      <span class="small">${esc(categoryById(item.category).label)} · ${item.units.filter((unit) => unitStatus(unit, item, pkg.id) === "disponible").length} disponibles</span>
+                    </span><span class="tag" data-group-count>${item.units.filter((unit) => selected.has(unit.id)).length} elegidas</span></summary>
+                    ${pending ? `<p class="notice warning">Pendiente de identificar: ${pending.quantity} unidades.
+                      ${pending.salida ? "Selecciona exactamente esa cantidad para conservar el registro de salida y regreso." : "Selecciona las unidades que corresponden a esta producción."}</p>` : ""}
+                    ${item.units.map((unit) => {
+                      const status = unitStatus(unit, item, pkg.id);
+                      const blocked = status !== "disponible" && !selected.has(unit.id);
+                      const search = [item.name, categoryById(item.category).label, unit.label, unit.serial, unit.location].join(" ").toLowerCase();
+                      const bag = pkg.bags[unit.id] ?? unit.location;
+                      return `<div class="pick-unit" data-pick-text="${esc(search)}">
+                        <label class="selectable ${blocked ? "is-blocked" : ""}">
+                        <input type="checkbox" name="selectedUnits" value="${esc(unit.id)}" ${selected.has(unit.id) ? "checked" : ""} ${blocked ? "disabled" : ""} />
+                        <span><strong>${esc(unitName(unit))}</strong><span class="small">${esc(unit.location || "Sin ubicación")} · ${esc(unit.condition)}</span></span>
+                        <span class="tag ${statusClass[status]}">${statusLabels[status]}</span>
+                        </label>
+                        <div class="field pick-bag-field" ${selected.has(unit.id) ? "" : "hidden"}>
+                          <label for="bag-${esc(unit.id)}">Maleta para esta producción</label>
+                          <input id="bag-${esc(unit.id)}" name="bag-${esc(unit.id)}" data-unit-bag maxlength="120" list="bag-suggestions" placeholder="Ej. Maleta 1" value="${esc(bag)}" ${blocked ? "disabled" : ""} />
+                        </div>
+                      </div>`;
+                    }).join("")}
+                  </details>`;
                 })
                 .join("")
             : `<div class="empty small-empty">Agrega material al inventario primero.</div>`
         }
       </div>
+      <p class="empty small-empty" data-pick-empty hidden>No hay material con esos filtros.</p>
       <div class="modal-actions">
         <button class="button primary" type="submit">Guardar material</button>
       </div>
@@ -876,6 +1108,8 @@ function renderPackageItemsModal() {
 // ---------- Events (delegated once, so re-rendering never loses listeners) ----------
 
 const clickActions = [
+  ["data-add-unit", () => resizeUnitEditors(document.querySelectorAll("[data-unit-id]").length + 1)],
+  ["data-remove-unit", (el) => removeUnitEditor(el.dataset.removeUnit)],
   ["data-view", (el) => setView(el.dataset.view)],
   ["data-reload", () => location.reload()],
   ["data-open-modal", (el) => openModal({ type: el.dataset.openModal, category: state.ui.category })],
@@ -888,7 +1122,7 @@ const clickActions = [
   ["data-edit-item", (el) => openModal({ type: "item", itemId: el.dataset.editItem })],
   ["data-delete-item", (el) => deleteInventoryItem(el.dataset.deleteItem)],
   ["data-return-loan", (el) => returnLoan(el.dataset.returnLoan)],
-  ["data-select-package", (el) => ((state.ui.packageId = el.dataset.selectPackage), setView("packages"))],
+  ["data-select-package", (el) => ((state.ui.packageId = el.dataset.selectPackage), (state.ui.packageBagFilter = "todos"), setView("packages"))],
   ["data-check-mode", (el) => ((state.ui.checklistMode = el.dataset.checkMode), render())],
   ["data-duplicate-package", (el) => duplicatePackage(el.dataset.duplicatePackage)],
   ["data-delete-package", (el) => deletePackage(el.dataset.deletePackage)],
@@ -913,10 +1147,12 @@ document.addEventListener("input", (event) => {
     refreshRows();
   }
   if (el.matches("[data-pick-search]")) {
-    const query = el.value.trim().toLowerCase();
-    document.querySelectorAll("[data-pick-text]").forEach((row) => {
-      row.hidden = !row.dataset.pickText.includes(query);
-    });
+    filterPicker();
+  }
+  if (el.matches("[data-unit-bag]")) refreshPickerBagOptions();
+  if (el.matches("[data-unit-id] [name=serial], [data-unit-id] [name=label]")) {
+    const editor = el.closest("[data-unit-id]");
+    editor.querySelector("[data-unit-title]").textContent = editor.querySelector("[name=serial]").value || editor.querySelector("[name=label]").value || "Sin identificador";
   }
 });
 
@@ -924,6 +1160,15 @@ document.addEventListener("change", (event) => {
   const el = event.target;
   if (el.matches("[data-status-filter]")) (state.ui.statusFilter = el.value), refreshRows();
   if (el.matches("[data-condition-filter]")) (state.ui.conditionFilter = el.value), refreshRows();
+  if (el.matches("[data-unit-count]")) resizeUnitEditors(Number(el.value));
+  if (el.matches("[data-pick-category]")) filterPicker();
+  if (el.matches("[data-pick-bag]")) filterPicker();
+  if (el.matches("[data-package-bag]")) (state.ui.packageBagFilter = el.value), render();
+  if (el.matches("[name=selectedUnits]")) {
+    el.closest(".pick-unit").querySelector(".pick-bag-field").hidden = !el.checked;
+    updatePickerCounts();
+  }
+  if (el.matches("[data-check-accessory]")) updateAccessoryCheck(el.dataset.unit, el.dataset.checkAccessory, el.checked);
   if (el.matches("[data-check-item]")) updateCheck(el.dataset.checkItem, el.checked);
   if (el.matches("[data-import]")) importBackup(el);
 });
@@ -964,6 +1209,92 @@ function refreshRows() {
   if (list) list.innerHTML = renderInventoryRows();
 }
 
+function filterPicker() {
+  const query = document.querySelector("[data-pick-search]").value.trim().toLowerCase();
+  const category = document.querySelector("[data-pick-category]").value;
+  const bag = document.querySelector("[data-pick-bag]").value;
+  let visible = 0;
+  document.querySelectorAll("[data-pick-group]").forEach((group) => {
+    let matches = 0;
+    group.querySelectorAll("[data-pick-text]").forEach((row) => {
+      const location = row.querySelector("[data-unit-bag]").value;
+      row.hidden = !(row.dataset.pickText + " " + location.toLowerCase()).includes(query) ||
+        (bag !== "todos" && bagKey(location) !== bag);
+      if (!row.hidden) matches++;
+    });
+    group.hidden = !matches || (category !== "todos" && group.dataset.pickCategoryId !== category);
+    if (!group.hidden) {
+      visible++;
+      if (query) group.open = true;
+    }
+  });
+  document.querySelector("[data-pick-empty]").hidden = visible > 0;
+}
+
+function refreshPickerBagOptions() {
+  const select = document.querySelector("[data-pick-bag]");
+  const current = select.value;
+  const values = [...document.querySelectorAll("[data-unit-bag]")].map((input) => bagName(input.value));
+  select.innerHTML = bagOptions(values, current);
+  if (current !== "todos" && ![...select.options].some((option) => option.value === current)) select.value = "todos";
+  filterPicker();
+}
+
+function updatePickerCounts() {
+  document.querySelector("[data-pick-count]").textContent = `${document.querySelectorAll("[name=selectedUnits]:checked").length} unidades seleccionadas`;
+  document.querySelectorAll("[data-pick-group]").forEach((group) => {
+    group.querySelector("[data-group-count]").textContent = `${group.querySelectorAll("input:checked").length} elegidas`;
+  });
+}
+
+function unitReferences(id) {
+  const itemId = unitById(id)?.item.id;
+  return state.packages.filter((pkg) => pkg.selectedUnits.includes(id) || pkg.pendingUnits[itemId]);
+}
+
+function removeUnitEditor(id) {
+  const editor = [...document.querySelectorAll("[data-unit-id]")].find((row) => row.dataset.unitId === id);
+  const count = document.querySelectorAll("[data-unit-id]").length;
+  if (!editor || count <= 1) return showToast("El producto debe tener al menos una unidad.", "danger");
+  if (unitReferences(id).length) return showToast("Esta unidad está vinculada a una producción. Conserva sus datos para mantener el historial.", "danger");
+  if (!confirm("¿Eliminar esta unidad del producto?")) return;
+  editor.remove();
+  document.querySelector("[data-unit-count]").value = count - 1;
+}
+
+function resizeUnitEditors(count) {
+  const list = document.querySelector("[data-unit-editors]");
+  const editors = [...list.children];
+  const input = document.querySelector("[data-unit-count]");
+  if (!Number.isInteger(count) || count < 1 || count > 9999) {
+    input.value = editors.length;
+    return showToast("La cantidad debe estar entre 1 y 9999.", "danger");
+  }
+  if (count < editors.length) {
+    const removed = editors.slice(count);
+    if (removed.some((editor) => unitReferences(editor.dataset.unitId).length)) {
+      input.value = editors.length;
+      return showToast("No puedes eliminar unidades vinculadas a producciones. Conserva sus datos para mantener el historial.", "danger");
+    }
+    if (!confirm(`¿Eliminar las últimas ${removed.length} unidades y sus datos?`)) {
+      input.value = editors.length;
+      return;
+    }
+    removed.forEach((editor) => editor.remove());
+  } else {
+    const labels = new Set(editors.map((editor) => editor.querySelector("[name=label]").value.toLowerCase()));
+    let number = 1;
+    for (let i = editors.length; i < count; i++) {
+      while (labels.has(`unidad ${number}`)) number++;
+      const unit = newUnit(number++);
+      labels.add(unit.label.toLowerCase());
+      list.insertAdjacentHTML("beforeend", renderUnitEditor(unit, i, count <= 5));
+    }
+  }
+  if (count <= 5) [...list.children].forEach((editor) => (editor.open = true));
+  input.value = count;
+}
+
 function setView(view) {
   state.ui.view = view;
   modal = null;
@@ -987,26 +1318,54 @@ function closeModal() {
 async function saveItemFromForm(form, again) {
   const data = Object.fromEntries(new FormData(form));
   const id = form.dataset.id;
+  const existing = inventoryById(id);
+  const units = [...form.querySelectorAll("[data-unit-id]")].map((editor, i) => {
+    const value = (name) => editor.querySelector(`[name=${name}]`).value.trim();
+    const previous = existing?.units.find((unit) => unit.id === editor.dataset.unitId);
+    const unit = {
+      id: editor.dataset.unitId,
+      label: value("label") || `Unidad ${i + 1}`,
+      serial: value("serial"), location: value("location"), status: value("status"), condition: value("condition"),
+      loan_to: value("loan_to"), loan_since: value("loan_to") ? value("loan_since") || today() : "",
+      notes: value("unit_notes"),
+    };
+    // Saving another unit must not silently clear migration reminders in collapsed editors.
+    unit.needs_review = previous?.needs_review === true && !editor.open;
+    return unit;
+  });
   const payload = {
     name: data.name.trim(),
     // Empty when the item sits in "Sin categoría" and the user didn't pick a new one.
     category: data.category || UNCATEGORIZED.id,
     description: data.description.trim(),
-    quantity: Math.min(Math.max(Math.trunc(Number(data.quantity)) || 1, 1), 9999),
-    serial: data.serial.trim(),
-    location: data.location.trim(),
-    status: manualStatuses.includes(data.status) ? data.status : "disponible",
-    condition: data.condition,
-    notes: data.notes.trim(),
-    loan_to: data.loan_to.trim(),
-    loan_since: data.loan_to.trim() ? data.loan_since || today() : "",
+    accessories: normalizeAccessories(data.accessories.split(/\r?\n/).map((name) =>
+      existing?.accessories.find((accessory) => accessory.name.toLowerCase() === name.trim().toLowerCase()) || name)),
+    quantity: units.length,
+    units,
+    notes: form.querySelector("#f-notes").value.trim(),
     updated_at: new Date().toISOString(),
   };
 
   if (!payload.name) return showToast("El nombre es obligatorio.", "danger");
-  const serial = payload.serial.toLowerCase();
-  const duplicate = serial && state.inventory.find((item) => item.id !== id && item.serial.toLowerCase() === serial);
-  if (duplicate) return showToast(`El serial ${payload.serial} ya está registrado en "${duplicate.name}".`, "danger");
+  if (existing?.units.some((unit) => !units.some((entry) => entry.id === unit.id) && unitReferences(unit.id).length)) {
+    return showToast("No puedes eliminar unidades vinculadas a producciones.", "danger");
+  }
+  const serials = new Set();
+  const names = new Set();
+  for (const unit of units) {
+    const serial = unit.serial.toLowerCase();
+    const duplicate = serial && state.inventory.find((item) => item.id !== id && item.units.some((entry) => entry.serial.toLowerCase() === serial));
+    if (serial && (serials.has(serial) || duplicate)) return showToast(`El serial ${unit.serial} ya está registrado${duplicate ? ` en "${duplicate.name}"` : " en este producto"}.`, "danger");
+    if (serial) serials.add(serial);
+    const name = unitName(unit).toLowerCase();
+    if (names.has(name)) return showToast("Cada unidad debe tener un serial o identificador diferente dentro del producto.", "danger");
+    names.add(name);
+    const old = existing?.units.find((entry) => entry.id === unit.id);
+    if (openPackages().some((pkg) => pkg.selectedUnits.includes(unit.id) || pkg.pendingUnits[id]) &&
+        ((unit.loan_to && unit.loan_to !== old?.loan_to) || (unit.status !== "disponible" && unit.status !== old?.status))) {
+      return showToast(`Retira ${unitName(unit)} de su producción antes de prestarla o cambiar su disponibilidad.`, "danger");
+    }
+  }
 
   if (id) {
     state.inventory = state.inventory.map((item) => (item.id === id ? { ...item, ...payload } : item));
@@ -1050,19 +1409,29 @@ async function deleteInventoryItem(id) {
   if (!confirm(`¿Eliminar "${item.name}"? Esta acción no se puede deshacer.${warning}`)) return;
 
   state.inventory = state.inventory.filter((entry) => entry.id !== id);
+  const deletedUnits = new Set(item.units.map((unit) => unit.id));
   state.packages.forEach((pkg) => {
     pkg.items = pkg.items.filter((itemId) => itemId !== id);
-    delete pkg.checklist.salida[id];
-    delete pkg.checklist.regreso[id];
+    pkg.selectedUnits = pkg.selectedUnits.filter((unitId) => !deletedUnits.has(unitId));
+    delete pkg.pendingUnits[id];
+    for (const unitId of deletedUnits) {
+      delete pkg.checklist.salida[unitId];
+      delete pkg.checklist.regreso[unitId];
+      delete pkg.bags[unitId];
+      delete pkg.accessories[unitId];
+      delete pkg.accessoryChecks.salida[unitId];
+      delete pkg.accessoryChecks.regreso[unitId];
+    }
   });
   await commit("Material eliminado.");
 }
 
 async function returnLoan(id) {
-  const item = inventoryById(id);
-  if (!item) return;
-  Object.assign(item, { loan_to: "", loan_since: "", updated_at: new Date().toISOString() });
-  await commit(`"${item.name}" marcado como devuelto.`);
+  const entry = unitById(id);
+  if (!entry) return;
+  Object.assign(entry.unit, { loan_to: "", loan_since: "" });
+  entry.item.updated_at = new Date().toISOString();
+  await commit(`"${entry.item.name} · ${unitName(entry.unit)}" marcado como devuelto.`);
 }
 
 async function savePackageFromForm(form) {
@@ -1075,7 +1444,11 @@ async function savePackageFromForm(form) {
     date: data.date,
     notes: data.notes.trim(),
     items: [],
-    units: {},
+    selectedUnits: [],
+    pendingUnits: {},
+    bags: {},
+    accessories: {},
+    accessoryChecks: { salida: {}, regreso: {} },
     checklist: { salida: {}, regreso: {} },
     closed_at: null,
     created_at: new Date().toISOString(),
@@ -1084,57 +1457,116 @@ async function savePackageFromForm(form) {
   state.ui.packageId = pkg.id;
   state.ui.view = "packages";
   state.ui.checklistMode = "salida";
+  state.ui.packageBagFilter = "todos";
   modal = { type: "package-items" };
   await commit("Producción creada.");
 }
 
 async function savePackageItemsFromForm(form) {
   const pkg = getPackage();
-  if (!pkg) return;
+  if (!pkg || pkg.closed_at) return;
   const data = new FormData(form);
-  const items = data.getAll("items").filter((id) => inventoryById(id));
-  const keep = (checks) => Object.fromEntries(Object.entries(checks).filter(([id]) => items.includes(id)));
-  pkg.items = items;
-  pkg.units = Object.fromEntries(
-    items.map((id) => [id, Math.min(Math.max(Math.trunc(Number(data.get(`units-${id}`))) || 1, 1), inventoryById(id).quantity)]),
-  );
-  pkg.checklist = { salida: keep(pkg.checklist.salida), regreso: keep(pkg.checklist.regreso) };
+  const selected = [...new Set(data.getAll("selectedUnits"))].filter((id) => unitById(id));
+  for (const id of selected) {
+    const { unit, item } = unitById(id);
+    if (!pkg.selectedUnits.includes(id) && unitStatus(unit, item, pkg.id) !== "disponible") {
+      return showToast(`${unitName(unit)} no está disponible para esta producción.`, "danger");
+    }
+  }
+  // Do not discard a unit's departure/return history when editing the packing list.
+  if (pkg.selectedUnits.some((id) => pkg.checklist.salida[id] && !selected.includes(id))) {
+    return showToast("Conserva las unidades que ya tienen salida registrada. Desmarca su salida primero si fue un error.", "danger");
+  }
+  for (const [itemId, pending] of Object.entries(pkg.pendingUnits)) {
+    const item = inventoryById(itemId);
+    const chosen = selected.filter((id) => item.units.some((unit) => unit.id === id));
+    if (pending.salida && chosen.length !== pending.quantity) {
+      return showToast(`Identifica ${pending.quantity} ${pending.quantity === 1 ? "unidad" : "unidades"} de ${item.name} para conservar su salida registrada.`, "danger");
+    }
+  }
+  const keep = (checks) => Object.fromEntries(Object.entries(checks).filter(([id]) => selected.includes(id)));
+  const checklist = { salida: keep(pkg.checklist.salida), regreso: keep(pkg.checklist.regreso) };
+  for (const [itemId, pending] of Object.entries(pkg.pendingUnits)) {
+    for (const id of selected.filter((id) => inventoryById(itemId).units.some((unit) => unit.id === id))) {
+      if (pending.salida) checklist.salida[id] = true;
+      if (pending.salida && pending.regreso) checklist.regreso[id] = true;
+    }
+  }
+  pkg.selectedUnits = selected;
+  pkg.pendingUnits = {};
+  pkg.checklist = checklist;
+  pkg.bags = Object.fromEntries(selected.map((id) => [id, bagName(data.get(`bag-${id}`))]));
+  pkg.accessories = Object.fromEntries(selected.map((id) => [id, pkg.accessories[id] || unitById(id).item.accessories.map((accessory) => ({ ...accessory }))]));
+  pkg.accessoryChecks = {
+    salida: Object.fromEntries(selected.map((id) => [id, pkg.accessoryChecks.salida[id] || {}])),
+    regreso: Object.fromEntries(selected.map((id) => [id, pkg.accessoryChecks.regreso[id] || {}])),
+  };
+  state.ui.packageBagFilter = "todos";
+  syncPackageItems(pkg);
   modal = null;
   await commit("Material actualizado.");
 }
 
 async function updateCheck(itemId, checked) {
   const pkg = getPackage();
-  if (!pkg || pkg.closed_at) return;
+  if (!pkg || pkg.closed_at || !pkg.selectedUnits.includes(itemId)) return;
   const mode = state.ui.checklistMode;
+  if (mode === "regreso" && !pkg.checklist.salida[itemId]) return;
   if (checked) pkg.checklist[mode][itemId] = true;
   else delete pkg.checklist[mode][itemId];
   // Unchecking salida means it never left, so it can't be pending on regreso.
-  if (mode === "salida" && !checked) delete pkg.checklist.regreso[itemId];
+  if (mode === "salida" && !checked) {
+    delete pkg.checklist.regreso[itemId];
+    delete pkg.accessoryChecks.salida[itemId];
+    delete pkg.accessoryChecks.regreso[itemId];
+  }
+  await commit();
+}
+
+async function updateAccessoryCheck(unitId, accessoryId, checked) {
+  const pkg = getPackage();
+  const mode = state.ui.checklistMode;
+  if (!pkg || pkg.closed_at || !pkg.selectedUnits.includes(unitId) || !pkg.checklist.salida[unitId] ||
+      !pkg.accessories[unitId]?.some((accessory) => accessory.id === accessoryId) ||
+      (mode === "regreso" && !pkg.accessoryChecks.salida[unitId]?.[accessoryId])) return;
+  pkg.accessoryChecks[mode][unitId] ||= {};
+  if (checked) pkg.accessoryChecks[mode][unitId][accessoryId] = true;
+  else delete pkg.accessoryChecks[mode][unitId][accessoryId];
+  if (mode === "salida" && !checked && pkg.accessoryChecks.regreso[unitId]) delete pkg.accessoryChecks.regreso[unitId][accessoryId];
   await commit();
 }
 
 async function finishPackage(id) {
   const pkg = state.packages.find((entry) => entry.id === id);
-  if (!pkg) return;
+  if (!pkg || pkg.closed_at) return;
+  if (Object.keys(pkg.pendingUnits).length) return showToast("Identifica las unidades pendientes en Elegir material antes de finalizar.", "danger");
   const missing = checklistItems(pkg, "regreso").filter((itemId) => !pkg.checklist.regreso[itemId]);
   const names = missing
-    .map((itemId) => inventoryById(itemId))
+    .map((unitId) => unitById(unitId))
     .filter(Boolean)
-    .map((item) => (item.quantity > 1 ? `${item.name} ×${unitsIn(pkg, item)}` : item.name));
-  const message = names.length
+    .map(({ item, unit }) => `${item.name} · ${unitName(unit)}`);
+  const accessoriesMissing = missingAccessories(pkg);
+  const accessoryNames = accessoriesMissing.map(({ unitId, name }) => {
+    const { item, unit } = unitById(unitId);
+    return `${item.name} · ${unitName(unit)}: ${name}`;
+  });
+  let message = names.length
     ? `Faltan por regresar ${names.length} equipos:\n\n- ${names.join("\n- ")}\n\nQuedarán marcados como "Extraviado" para que los busques. ¿Finalizar?`
     : "¿Finalizar la producción? El material quedará disponible otra vez.";
+  if (accessoryNames.length) message = `Accesorios pendientes de regreso:\n\n- ${accessoryNames.join("\n- ")}\n\n${message}`;
   if (!confirm(message)) return;
 
   const now = new Date().toISOString();
-  // shortcut: a missing multi-unit item marks the whole item as lost; split units if partial losses get common.
-  missing.forEach((itemId) => {
-    const item = inventoryById(itemId);
-    if (item) Object.assign(item, { status: "perdido", updated_at: now });
+  missing.forEach((unitId) => {
+    const entry = unitById(unitId);
+    if (entry) {
+      entry.unit.status = "perdido";
+      entry.item.updated_at = now;
+    }
   });
   pkg.closed_at = now;
-  await commit(names.length ? `Producción finalizada. ${names.length} equipos por revisar.` : "Producción finalizada. Todo regresó.");
+  await commit(names.length ? `Producción finalizada. ${names.length} ${names.length === 1 ? "unidad" : "unidades"} por revisar.` :
+    accessoryNames.length ? `Producción finalizada. ${accessoryNames.length} accesorios pendientes de regreso.` : "Producción finalizada. Todo regresó.");
 }
 
 async function duplicatePackage(id) {
@@ -1145,16 +1577,31 @@ async function duplicatePackage(id) {
     id: uid(),
     name: `${source.name} (copia)`,
     date: "",
-    items: source.items.filter((itemId) => inventoryById(itemId)),
-    units: { ...source.units },
+    items: [],
+    selectedUnits: source.selectedUnits.filter((id) => {
+      const entry = unitById(id);
+      return entry && unitStatus(entry.unit, entry.item) === "disponible";
+    }),
+    pendingUnits: {},
+    bags: {},
+    accessories: {},
+    accessoryChecks: { salida: {}, regreso: {} },
     checklist: { salida: {}, regreso: {} },
     closed_at: null,
     created_at: new Date().toISOString(),
   };
+  copy.bags = Object.fromEntries(copy.selectedUnits.map((unitId) => [unitId, source.bags[unitId] || ""]));
+  copy.accessories = Object.fromEntries(copy.selectedUnits.map((unitId) => [unitId, unitById(unitId).item.accessories.map((accessory) => ({ ...accessory }))]));
+  // Old lists describe quantities only: the copy must also ask which units to take.
+  for (const [itemId, pending] of Object.entries(source.pendingUnits)) {
+    if (inventoryById(itemId)) copy.pendingUnits[itemId] = { quantity: pending.quantity, salida: false, regreso: false };
+  }
+  syncPackageItems(copy);
   state.packages.unshift(copy);
   state.ui.packageId = copy.id;
   state.ui.checklistMode = "salida";
-  await commit("Producción duplicada con el mismo material.");
+  state.ui.packageBagFilter = "todos";
+  await commit("Producción duplicada con las unidades disponibles. Revisa el material antes de la salida.");
 }
 
 async function deletePackage(id) {
@@ -1162,13 +1609,14 @@ async function deletePackage(id) {
   if (!pkg || !confirm(`¿Eliminar la producción "${pkg.name}"? El material no se borra.`)) return;
   state.packages = state.packages.filter((entry) => entry.id !== id);
   state.ui.packageId = null;
+  state.ui.packageBagFilter = "todos";
   await commit("Producción eliminada.");
 }
 
 async function exportBackup() {
   const stamp = today();
   const json = JSON.stringify(
-    { app: "fotostock", version: 1, exportedAt: new Date().toISOString(), inventory: state.inventory,
+    { app: "fotostock", version: 2, exportedAt: new Date().toISOString(), inventory: state.inventory,
       packages: state.packages,
       categories: state.categories,
       hiddenCategories: state.hiddenCategories,
@@ -1236,6 +1684,7 @@ async function importBackup(input) {
   state.categories = data.categories;
   state.hiddenCategories = data.hiddenCategories;
   state.ui.packageId = null;
+  state.ui.packageBagFilter = "todos";
   await commit("Respaldo importado.");
 }
 
